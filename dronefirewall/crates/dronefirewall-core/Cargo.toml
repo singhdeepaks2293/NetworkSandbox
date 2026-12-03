@@ -1,0 +1,34 @@
+[package]
+name = "dronefirewall-core"
+version = "0.1.0"
+edition = "2021"
+description = "Drones Firewall — shared NGFW engine: stateful firewall, App-ID, NAT, WireGuard, HA, FortiOS- and PAN-OS-style CLIs and a web GUI"
+license = "MIT"
+rust-version = "1.89"
+
+[lib]
+name = "dronefirewall_core"
+path = "src/lib.rs"
+
+[dependencies]
+argon2 = { version = "0.5", features = ["std"] }
+libc = "0.2"
+netlink-packet-core = "0.9"
+netlink-packet-netfilter = "0.4"
+netlink-sys = "0.8"
+ring = "0.17"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+chacha20poly1305 = "0.10"
+blake2 = "0.10"
+webpki-roots = "0.26"
+rand_core = { version = "0.6", features = ["getrandom"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+russh = { version = "0.54", default-features = false, features = ["ring", "flate2"] }
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+boringtun = { version = "0.7", default-features = false }

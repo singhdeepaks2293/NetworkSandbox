@@ -1,0 +1,14 @@
+[package]
+name = "drone-fortigate"
+version = "0.1.0"
+edition = "2021"
+description = "Drones Firewall — DRN-FGT flavour binary"
+license = "MIT"
+rust-version = "1.89"
+
+[[bin]]
+name = "drone-fortigate"
+path = "src/main.rs"
+
+[dependencies]
+dronefirewall-core = { path = "../dronefirewall-core" }

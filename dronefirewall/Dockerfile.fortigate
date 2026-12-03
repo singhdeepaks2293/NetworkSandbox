@@ -1,0 +1,51 @@
+# Drones Firewall — FortiGate flavour (DRN-FGT).
+# Adapted from the NetworkSandbox firewall Dockerfile. NOT verified in the
+# sandbox (no Docker there); compose up is owed on a host.
+#
+#   docker build -f Dockerfile.fortigate -t dronefirewall-fgt:latest .
+#   docker run -d --name df-fgt \
+#     --sysctl net.ipv4.ip_forward=0 \
+#     --sysctl net.ipv6.conf.all.forwarding=0 \
+#     -e DRONES_ADMIN_PASSWORD=<redacted> \
+#     -p 8081:8081 -p 2225:2225 dronefirewall-fgt:latest
+#
+# Userspace dataplane (default). NET_RAW is needed for AF_PACKET and is in
+# Docker's default capability set. The daemon refuses to start while kernel
+# forwarding is on in its network namespace, so turn it off explicitly.
+# Kernel (nftables) dataplane: add `system dataplane kernel` to the config,
+# grant NET_ADMIN and turn forwarding ON instead.
+# Health: GET https://<host>:8081/healthz returns 200 only while the
+# firewall is enforcing and 503 when degraded. This scratch image has no
+# HTTP client, so there is no Docker HEALTHCHECK; probe it from the
+# orchestrator instead.
+FROM rust:1.89-alpine AS build
+
+RUN apk add --no-cache musl-dev gcc
+WORKDIR /src
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+# Static musl binary, size-optimised (see profile.release in Cargo.toml).
+# The web UI (crates/drone-fortigate/ui/) is compiled into the binary.
+RUN cargo build --release --locked -p drone-fortigate
+
+RUN mkdir -p /out/etc/firewall \
+    && printf '%s\n' \
+       'system hostname drone-fgt' \
+       'system cli-port 2201' \
+       'system gui-port 8081' \
+       'system gui-bind 0.0.0.0' \
+       'system tls on' \
+       > /out/etc/firewall/firewall.conf
+
+FROM scratch
+
+COPY --from=build /src/target/release/drone-fortigate /drone-fortigate
+COPY --from=build /out/etc/firewall /etc/firewall
+
+# 8081 = web GUI (HTTPS), 2225 = SSH, 2201 = plaintext CLI (loopback inside
+# the container; use `docker exec ... /drone-fortigate cli` to reach it).
+EXPOSE 8081 2225 2201
+ENTRYPOINT ["/drone-fortigate"]
+CMD ["daemon", "--config", "/etc/firewall/firewall.conf", "--ssh-host", "0.0.0.0"]
