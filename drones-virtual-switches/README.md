@@ -48,6 +48,10 @@ DRONES_TIMER_SCALE=0.1 ./target/debug/drones-iosxe-router \
   --data-dir /tmp/drones-lab/ios --registry-dir /tmp/drones-lab/reg
 ssh -p 2222 admin@127.0.0.1   # password: droneslab
 ssh -p 2223 admin@127.0.0.1   # password: droneslab
+# Terminal 3 — FortiGate-style firewall (DRN-FGT), SSH 2224, no SNMP
+./target/debug/drones-fortigate \
+  --data-dir /tmp/drones-lab/fgt
+ssh -p 2224 admin@127.0.0.1   # password: droneslab
 ```
 
 The two routers discover each other through the shared registry directory
@@ -84,23 +88,32 @@ this is a lab appliance, not a hardened image.
 
 ## Ports and environment
 
-| Setting | EOS | IOS-XE | Env var |
-| --- | --- | --- | --- |
-| SSH | 2222 | 2223 | `DRONES_SSH_PORT` |
-| SNMP (UDP) | 161 (host 1161) | 161 (host 1162) | `DRONES_SNMP_PORT` |
-| Data dir | `data-eos` | `data-iosxe` | `--data-dir` |
-| Registry dir | `<data-dir>/../lab-state` | same | `--registry-dir` |
-| Timer scale | 1.0 (real time) | 1.0 | `DRONES_TIMER_SCALE` |
+| Setting | EOS | IOS-XE | FortiGate (DRN-FGT) | Env var |
+| --- | --- | --- | --- | --- |
+| SSH | 2222 | 2223 | 2224 | `DRONES_SSH_PORT` |
+| SNMP (UDP) | 161 (host 1161) | 161 (host 1162) | — (no agent) | `DRONES_SNMP_PORT` |
+| Data dir | `data-eos` | `data-iosxe` | `~/.drones-fortigate` | `--data-dir` |
+| Registry dir | `<data-dir>/../lab-state` | same | — (unused) | `--registry-dir` |
+| Timer scale | 1.0 (real time) | 1.0 | — (unused) | `DRONES_TIMER_SCALE` |
+
+The firewall is not in `docker-compose.yml` (no compose service yet);
+run it natively as above.
 
 ## Verification
 
 ```bash
-cargo test            # 22 unit tests (CLI parsing, error strings, RIB,
-                      # OSPF/BGP state machines, persistence round-trip)
-python3 harness/run.py            # Netmiko harness: 36 golden diffs,
-                      # 7 negative tests, config-apply + privilege tests,
-                      # write-memory + restart persistence test,
-                      # best-effort live SNMP GET
+cargo test            # 60 unit tests: 28 router (CLI parsing, error
+                      # strings, RIB, OSPF/BGP state machines, persistence
+                      # round-trip) + 32 firewall (frame machine, AAA,
+                      # policy validation, iprope lookup, persistence)
+python3 harness/run.py            # Netmiko harness: 52 checks (golden
+                      # diffs, negative tests, config-apply + privilege
+                      # tests, write-memory + restart persistence,
+                      # best-effort live SNMP GET)
+python3 harness/run_fortigate.py  # Netmiko harness for the firewall:
+                      # 30 checks (real fortinet connect, read surface,
+                      # config round-trip via send_config_set, iprope
+                      # lookup, negative tests, backup, persistence)
 python3 harness/run.py --update-goldens   # re-capture goldens (only after
                       # a deliberate, reviewed change to `show` output)
 ```

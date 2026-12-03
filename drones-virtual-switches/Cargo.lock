@@ -365,6 +365,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "drones-fortigate"
+version = "1.0.0"
+dependencies = [
+ "drones-core",
+ "rand_core",
+ "russh",
+ "tokio",
+]
+
+[[package]]
 name = "drones-iosxe-router"
 version = "1.0.0"
 dependencies = [

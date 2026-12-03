@@ -1,0 +1,16 @@
+[package]
+name = "drones-fortigate"
+version = "1.0.0"
+edition = "2021"
+description = "Drones virtual firewall, FortiOS-flavour CLI (DRN-FGT)"
+license = "Apache-2.0"
+
+[[bin]]
+name = "drones-fortigate"
+path = "src/main.rs"
+
+[dependencies]
+drones-core = { path = "../drones-core" }
+russh = { workspace = true }
+tokio = { workspace = true }
+rand_core = { version = "0.6", features = ["getrandom", "std"] }
