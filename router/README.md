@@ -251,12 +251,11 @@ decrypted packet would double-wrap). See DESIGN.md §13c.
   fakes a reply; the CLI unit tests cover that path.
 - **No Docker in the sandbox**: the Dockerfiles and compose file
   are untested (see above).
-- **SNMP SET is rejected** (read-only agent) and **SNMPv3 is not
-  implemented**. SNMP traps: live-wire delivery over real
-  interfaces is unverified in the sandbox (see [SNMP
-  traps](#snmp-traps)); the Inform ACK path is implemented but
-  unverifiable on the wire here; VRF-bound trap hosts are
-  delivered via the default routing table.
+- **SNMP**: SNMPv2c and SNMPv3 agent with SET support. SNMP traps:
+  live-wire delivery over real interfaces is unverified in the
+  sandbox (see [SNMP traps](#snmp-traps)); the Inform ACK path is
+  implemented but unverifiable on the wire here; VRF-bound trap
+  hosts are delivered via the default routing table.
 - **IPsec: no live vendor box and no live strongSwan handshake
   proven** — the proof is Drones↔Drones (`tests/ipsec.rs`) plus
   RFC/NIST test vectors in the unit tests and the strongSwan
@@ -266,11 +265,14 @@ decrypted packet would double-wrap). See DESIGN.md §13c.
   TUN device in the user namespace). No production GRE send path
   in the forwarding plane yet; VTI and crypto-map policies must
   not overlap on the same inner prefixes.
-- **`traceroute`, `reload`, `copy ... tftp:` / `flash:`,
-  `redistribute`, route-maps, prefix-lists, OSPF stub/NSSA areas,
-  `default-information originate`, `distance ospf`, `banner`,
-  `clock`, `write erase`, and `area`/`redistribute` under OSPF are
-  NOT IMPLEMENTED and rejected with invalid-input.
+- **NOT IMPLEMENTED and rejected with invalid-input**: `copy ...
+  tftp:` / `flash:` (anything involving tftp:/flash:/ftp:), OSPF
+  stub/NSSA areas (`area ... stub|nssa`), `default-information
+  originate` and `distance ospf` under `router ospf`, and
+  `log-adjacency-changes`. (Traceroute, reload / write erase,
+  redistribute — including under `router ospf` and `router bgp` —
+  route-maps, prefix-lists, banners and clock are implemented
+  since Phase 2.)
 - **Passwords render as `md5$<hex>`** (Drones scheme; real vendors
   use type-5/type-9). OSPF auth keys and BGP passwords are carried
   in clear in the running-config and are lab-only.
@@ -288,14 +290,16 @@ decrypted packet would double-wrap). See DESIGN.md §13c.
   running-config does not render those lines for loopbacks (the
   Drones switch golden does; the router model does not have them).
 
-## Phase 2 candidates
+## Not implemented
 
 The following are `not-implemented` in the registry
-([FEATURES.md](FEATURES.md)) and are candidates for a later phase —
-listed here, not claimed built: `ospfv3`, `isis`, `eigrp`, `rip`,
-`mp-bgp`, `route-maps`, `prefix-lists`, `bfd`, `pbr`, `ip-sla`,
-`traceroute`, `port-channel`, `qos-queuing`, `snmp-set`, `snmpv3`,
+([FEATURES.md](FEATURES.md)) — 20 of 138 features — listed here,
+not claimed built: `netconf`, `restconf`, `gnmi`, `ssh`, `ptp`,
+`nbar`, `dot1x`, `tcl`, `bash`, `lisp`, `pfr`, `mvpn`, `vpls`,
 `snmp-trap-msdp`, `snmp-trap-isis`, `snmp-trap-eigrp`,
 `snmp-trap-pim`, `snmp-trap-mpls-ldp`, `snmp-trap-bfd`,
-`snmp-trap-ipsla`, `tacacs`, `radius`, `mpls`, `gre`,
-`pim`, `netconf`, `restconf`, `gnmi`, `eem`, `config-sessions`.
+`snmp-trap-ipsla`.
+
+The seven SNMP trap classes are not-implemented only because trap
+firing for them is not wired yet — the underlying protocols (MSDP,
+IS-IS, EIGRP, PIM, MPLS LDP, BFD, IP SLA) are implemented.

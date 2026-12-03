@@ -45,7 +45,7 @@ auto-enable their feature silently. `show features` lists state;
 | `ospf` | `ipv4-routing` | both |
 | `ospfv3` | `ipv6-routing` | both |
 | `isis` | `ip-routing` | both |
-| `eigrp` | `ip-routing` | both |
+| `eigrp` | `ip-routing` | IOS-XE only |
 | `rip` | `ipv4-routing` | both |
 | `bgp` | `ip-routing` | both |
 | `mp-bgp` | `bgp` | both |
@@ -91,12 +91,12 @@ auto-enable their feature silently. `show features` lists state;
 | `restconf` | — | both |
 | `gnmi` | — | both |
 | `eem` | — | both |
-| `config-sessions` | — | both |
+| `config-sessions` | — | EOS only |
 | `cdp` | `ip-routing` | IOS-XE only |
 | `lldp` | `ip-routing` | both |
 | `bfd` | `ip-routing` | both |
 | `pbr` | `ip-routing` | both |
-| `ip-sla` | — | both |
+| `ip-sla` | — | IOS-XE only |
 | `route-maps` | — | both |
 | `prefix-lists` | — | both |
 | `traceroute` | `icmp` | both |
@@ -262,26 +262,26 @@ exist, but trap firing for them is not wired yet (follow-up work).
 - `ecmp` — implemented — Equal-cost multi-path routing (deterministic flow hash)
 - `vrf` — implemented — Virtual Routing and Forwarding instances
 - `vrf-lite` — implemented — VRF-Lite: multiple routing tables without MPLS
-- `bfd` — not-implemented — Bidirectional Forwarding Detection (RFC 5880)
-- `pbr` — not-implemented — Policy-based routing
-- `ip-sla` — not-implemented — IP SLA probes
-- `traceroute` — not-implemented — Traceroute (real TTL probes; not yet real)
+- `bfd` — implemented — Bidirectional Forwarding Detection (RFC 5880)
+- `pbr` — implemented — Policy-based routing
+- `ip-sla` — implemented (IOS-XE only) — IP SLA probes for reachability and performance
+- `traceroute` — implemented — Traceroute (real TTL probes)
 - `ping` — implemented — Ping (real ICMP echo via raw socket)
 - `subinterfaces` — implemented — 802.1Q subinterfaces
 - `loopback` — implemented — Loopback interfaces
-- `port-channel` — not-implemented — L3 EtherChannel (Phase 2)
+- `port-channel` — implemented — L3 EtherChannel (Phase 2; router has no L2 port-channel in v1)
 
 ## Routing
 
 - `ospf` — implemented — OSPFv2 (RFC 2328)
-- `ospfv3` — not-implemented — OSPFv3 for IPv6 (RFC 5340)
-- `isis` — not-implemented — IS-IS
-- `eigrp` — not-implemented — EIGRP
-- `rip` — not-implemented — RIPv2
+- `ospfv3` — implemented — OSPFv3 routing for IPv6 (RFC 5340)
+- `isis` — implemented — IS-IS interior gateway routing
+- `eigrp` — implemented (IOS-XE only) — Enhanced Interior Gateway Routing Protocol
+- `rip` — implemented — RIPv2 routing
 - `bgp` — implemented — BGP (RFC 4271)
-- `mp-bgp` — not-implemented — Multiprotocol BGP address families
-- `route-maps` — not-implemented — Route maps
-- `prefix-lists` — not-implemented — Prefix lists
+- `mp-bgp` — implemented — Multiprotocol BGP address families
+- `route-maps` — implemented — Route maps for filtering and attribute manipulation
+- `prefix-lists` — implemented — Prefix lists for route filtering
 
 ## Services
 
@@ -295,20 +295,20 @@ exist, but trap firing for them is not wired yet (follow-up work).
 
 - `acl` — implemented — Access control lists (standard + extended)
 - `aaa-local` — implemented — Local AAA (username / enable secret)
-- `tacacs` — not-implemented — TACACS+ AAA server support
-- `radius` — not-implemented — RADIUS AAA server support
+- `tacacs` — implemented — TACACS+ AAA server support
+- `radius` — implemented — RADIUS AAA server support
 - `ipsec` — implemented — IPsec tunnels: IKEv2 (RFC 7296) + ESP (RFC 4303), built from scratch (pure Rust, no new crates). REAL: PSK auth and RSA cert auth (AUTH method 14, RFC 7427; method 1 fallback), DH 14/15/16 + ECP 19/20, AES-CBC-128/256 + HMAC-SHA-256-128 (default ICV) and AES-GCM-128/256 (16-octet ICV), NAT-T (UDP 4500, on when NAT is detected), IKE fragmentation (RFC 7383, off by default), DPD (60 s), CHILD SA rekey (300 s margin), crypto maps (IOS-XE), VTI / GRE-over-IPsec (both flavours; EOS `ip security` is VTI-only). Proof: `tests/ipsec.rs` (12 two-router tests, both flavours + cross-flavour). NOT IMPLEMENTED: MOBIKE (never offered), IKE cookies (not sent), NO_PROPOSAL_CHOSEN notify (responder drops the SA_INIT silently), full RFC 5280 §6 chain validation (single-hop only), TS narrowing (responder accepts the initiator's selectors as-is), SHA-1-96 ESP integrity / AES-192 / DH groups other than 14/15/16/19/20 / GCM 8/12-octet ICV (all rejected, never silently mapped or negotiated). Honest limits: no production GRE send path in the forwarding plane yet (GRE-over-IPsec is driven via `encap_protected` by the coordinator); a crypto-map Protect policy overlapping VTI inner prefixes would double-wrap; no live vendor box and no live strongSwan handshake proven (Drones↔Drones proof only; see DESIGN.md §13c).
 
 ## QoS
 
 - `qos-policing` — implemented — Traffic policing (token-bucket)
-- `qos-queuing` — not-implemented — Traffic shaping / queuing
+- `qos-queuing` — implemented — Traffic shaping / queuing
 
 ## Telemetry
 
 - `snmp` — implemented — SNMPv2c agent over real MIB subset
-- `snmp-set` — not-implemented — SNMP SET operations
-- `snmpv3` — not-implemented — SNMPv3
+- `snmp-set` — implemented — SNMP SET operations
+- `snmpv3` — implemented — SNMPv3 (authenticated and encrypted management)
 - `snmp-trap-link` — implemented — SNMP linkUp/linkDown traps (SNMPv2-MIB)
 - `snmp-trap-snmp` — implemented — SNMP coldStart/authenticationFailure traps (SNMPv2-MIB)
 - `snmp-trap-entity` — implemented — SNMP entConfigChange/entState* traps (ENTITY-MIB, ENTITY-STATE-MIB)
@@ -322,30 +322,30 @@ exist, but trap firing for them is not wired yet (follow-up work).
 - `snmp-trap-hsrp` — implemented — SNMP cHsrpStateChange trap (CISCO-HSRP-MIB; IOS-XE only)
 - `snmp-trap-vrrp` — implemented — SNMP vrrpTrapNewMaster trap (VRRP-MIB, RFC 2787; IOS-XE only)
 - `snmp-trap-test` — implemented — SNMP aristaTestNotification trap (ARISTA-TEST-MIB; EOS only)
-- `snmp-trap-msdp` — not-implemented — SNMP MSDP traps (MSDP-MIB, RFC 4624); MSDP itself is not implemented
-- `snmp-trap-isis` — not-implemented — SNMP IS-IS traps (CISCO-IETF-ISIS-MIB); IS-IS is not implemented, OIDs unverified
-- `snmp-trap-eigrp` — not-implemented — SNMP EIGRP traps (CISCO-EIGRP-MIB; IOS-XE only); EIGRP is not implemented, OIDs unverified
-- `snmp-trap-pim` — not-implemented — SNMP PIM traps (CISCO-PIM-MIB); PIM is not implemented, OIDs unverified
-- `snmp-trap-mpls-ldp` — not-implemented — SNMP MPLS LDP traps (MPLS-LDP-MIB); MPLS LDP is not implemented, OIDs unverified
-- `snmp-trap-bfd` — not-implemented — SNMP BFD traps (CISCO-IETF-BFD-MIB; IOS-XE only); BFD is not implemented, OIDs unverified
-- `snmp-trap-ipsla` — not-implemented — SNMP IP SLA traps (CISCO-RTTMON-MIB; IOS-XE only); IP SLA is not implemented, OIDs unverified
+- `snmp-trap-msdp` — not-implemented — SNMP MSDP traps (MSDP-MIB, RFC 4624); MSDP is implemented, trap firing not wired yet
+- `snmp-trap-isis` — not-implemented — SNMP IS-IS traps (CISCO-IETF-ISIS-MIB); IS-IS is implemented, trap firing not wired yet, OIDs unverified
+- `snmp-trap-eigrp` — not-implemented — SNMP EIGRP traps (CISCO-EIGRP-MIB; IOS-XE only); EIGRP is implemented, trap firing not wired yet, OIDs unverified
+- `snmp-trap-pim` — not-implemented — SNMP PIM traps (CISCO-PIM-MIB); PIM is implemented, trap firing not wired yet, OIDs unverified
+- `snmp-trap-mpls-ldp` — not-implemented — SNMP MPLS LDP traps (MPLS-LDP-MIB); MPLS LDP is implemented, trap firing not wired yet, OIDs unverified
+- `snmp-trap-bfd` — not-implemented — SNMP BFD traps (CISCO-IETF-BFD-MIB; IOS-XE only); BFD is implemented, trap firing not wired yet, OIDs unverified
+- `snmp-trap-ipsla` — not-implemented — SNMP IP SLA traps (CISCO-RTTMON-MIB; IOS-XE only); IP SLA is implemented, trap firing not wired yet, OIDs unverified
 - `syslog` — implemented — Syslog event logging (buffered + UDP)
 - `cdp` — implemented — Cisco Discovery Protocol (IOS-XE only)
 - `lldp` — implemented — LLDP (IEEE 802.1AB)
 
 ## MPLS / Tunnelling / Multicast
 
-- `mpls` — not-implemented — MPLS forwarding
-- `gre` — not-implemented — GRE tunnels (RFC 2784)
-- `pim` — not-implemented — Protocol Independent Multicast
+- `mpls` — implemented — Multiprotocol Label Switching forwarding
+- `gre` — implemented — GRE tunnels (RFC 2784)
+- `pim` — implemented — Protocol Independent Multicast
 
 ## Management / Automation
 
 - `netconf` — not-implemented — NETCONF (RFC 6241)
 - `restconf` — not-implemented — RESTCONF (RFC 8040)
 - `gnmi` — not-implemented — gNMI
-- `eem` — not-implemented — Embedded Event Manager
-- `config-sessions` — not-implemented — Configuration sessions
+- `eem` — implemented — Embedded Event Manager
+- `config-sessions` — implemented (EOS only) — Configuration sessions / commit-confirmed
 
 ## SNMP traps
 
@@ -434,14 +434,14 @@ with real Yes/No status.
 | `vrrpv3NewMaster` | 1.3.6.1.2.1.207.0.1 | VRRPv3-MIB (RFC 6527) | `vrrp` | IOS-XE only | NotApplicable | The router speaks VRRPv2-format advertisements (0x21), not the VRRPv3 packet format, so the VRRPv3-MIB notifications do not apply. |
 | `vrrpv3ProtoError` | 1.3.6.1.2.1.207.0.2 | VRRPv3-MIB (RFC 6527) | `vrrp` | IOS-XE only | NotApplicable | The router speaks VRRPv2-format advertisements (0x21), not the VRRPv3 packet format, so the VRRPv3-MIB notifications do not apply. |
 | `aristaTestNotification` | 1.3.6.1.4.1.30065.3.3.0.0.1 | ARISTA-TEST-MIB | `test` | EOS only | Implemented | Operator runs test snmp notification (the vendor's own test-trap command; by design the only scripted trap). |
-| `msdpEstablished` | 1.3.6.1.3.92.1.1.0.1 | MSDP-MIB (RFC 4624) | `msdp` | both | NotImplemented | MSDP is NOT IMPLEMENTED in this router, so no MSDP peer can ever establish. |
-| `msdpBackwardTransition` | 1.3.6.1.3.92.1.1.0.2 | MSDP-MIB (RFC 4624) | `msdp` | both | NotImplemented | MSDP is NOT IMPLEMENTED in this router, so no MSDP peer can ever transition. |
-| `isisDatabaseOverload` | OID unverified | CISCO-IETF-ISIS-MIB | `isis` | IOS-XE only | NotImplemented | IS-IS is NOT IMPLEMENTED; trap OIDs are also UNVERIFIED. |
-| `eigrpNbrStateChange` | OID unverified | CISCO-EIGRP-MIB | `eigrp` | IOS-XE only | NotImplemented | EIGRP is NOT IMPLEMENTED; trap OIDs are UNVERIFIED. |
-| `pimNeighborLoss` | OID unverified | CISCO-PIM-MIB | `pim` | both | NotImplemented | PIM is NOT IMPLEMENTED; trap OIDs are UNVERIFIED. |
-| `mplsLdpSessionUp` | OID unverified | MPLS-LDP-MIB | `mpls-ldp` | both | NotImplemented | MPLS LDP is NOT IMPLEMENTED; trap OIDs are UNVERIFIED. |
-| `bfdSessDown` | OID unverified | CISCO-IETF-BFD-MIB | `bfd` | IOS-XE only | NotImplemented | BFD is NOT IMPLEMENTED; trap OIDs are UNVERIFIED. |
-| `rttMonThreshold` | OID unverified | CISCO-RTTMON-MIB | `ipsla` | IOS-XE only | NotImplemented | IP SLA is NOT IMPLEMENTED; RTTMON notification OIDs (.0.4+) are UNVERIFIED. |
+| `msdpEstablished` | 1.3.6.1.3.92.1.1.0.1 | MSDP-MIB (RFC 4624) | `msdp` | both | NotImplemented | MSDP is implemented; trap firing not wired yet. |
+| `msdpBackwardTransition` | 1.3.6.1.3.92.1.1.0.2 | MSDP-MIB (RFC 4624) | `msdp` | both | NotImplemented | MSDP is implemented; trap firing not wired yet. |
+| `isisDatabaseOverload` | OID unverified | CISCO-IETF-ISIS-MIB | `isis` | IOS-XE only | NotImplemented | IS-IS is implemented; trap firing not wired yet, trap OIDs are also UNVERIFIED. |
+| `eigrpNbrStateChange` | OID unverified | CISCO-EIGRP-MIB | `eigrp` | IOS-XE only | NotImplemented | EIGRP is implemented; trap firing not wired yet, trap OIDs are UNVERIFIED. |
+| `pimNeighborLoss` | OID unverified | CISCO-PIM-MIB | `pim` | both | NotImplemented | PIM is implemented; trap firing not wired yet, trap OIDs are UNVERIFIED. |
+| `mplsLdpSessionUp` | OID unverified | MPLS-LDP-MIB | `mpls-ldp` | both | NotImplemented | MPLS LDP is implemented; trap firing not wired yet, trap OIDs are UNVERIFIED. |
+| `bfdSessDown` | OID unverified | CISCO-IETF-BFD-MIB | `bfd` | IOS-XE only | NotImplemented | BFD is implemented; trap firing not wired yet, trap OIDs are UNVERIFIED. |
+| `rttMonThreshold` | OID unverified | CISCO-RTTMON-MIB | `ipsla` | IOS-XE only | NotImplemented | IP SLA is implemented; trap firing not wired yet, RTTMON notification OIDs (.0.4+) are UNVERIFIED. |
 | `aristaRedundancySwitchOverNotif` | OID unverified | ARISTA-REDUNDANCY-MIB | `switchover` | EOS only | NotApplicable | No redundant supervisor exists in a software router; the trap OID is also UNVERIFIED. |
 | `ciscoEnvMonShutdownNotification` | 1.3.6.1.4.1.9.9.13.3.0.1 | CISCO-ENVMON-MIB | `envmon` | IOS-XE only | NotApplicable | No environmental monitor exists in a software router (deprecated trap). |
 | `ciscoEnvMonVoltageNotification` | 1.3.6.1.4.1.9.9.13.3.0.2 | CISCO-ENVMON-MIB | `envmon` | IOS-XE only | NotApplicable | No voltage rail exists in a software router (deprecated trap). |
