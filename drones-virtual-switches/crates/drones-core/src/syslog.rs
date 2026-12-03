@@ -134,6 +134,13 @@ const MONTHS: [&str; 12] = [
 ];
 
 /// "Jan 28 20:56:03" in UTC (civil-date arithmetic, std-only).
+/// "YYYY-MM-DD" (UTC) for the `show inventory` date row.
+pub fn iso_date(ts_unix: u64) -> String {
+    let days = (ts_unix / 86400) as i64;
+    let (y, m, d) = civil_from_days(days);
+    format!("{:04}-{:02}-{:02}", y, m, d)
+}
+
 pub fn month_day_time(ts_unix: u64) -> String {
     let days = (ts_unix / 86400) as i64;
     let secs = ts_unix % 86400;

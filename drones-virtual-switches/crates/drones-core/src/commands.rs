@@ -211,6 +211,7 @@ pub fn command_table(flavour: Flavour) -> Vec<CmdDef> {
     // -- show commands (EXEC) ------------------------------------------------
     let exec = M::EXEC;
     t.push(def(&["show", "version"], exec, 1, "System hardware and software status", h_show_version));
+    t.push(def(&["show", "inventory"], exec, 1, "Hardware inventory", h_show_inventory));
     t.push(def(&["show", "running-config"], exec, 1, "Current operating configuration", h_show_running));
     t.push(def(&["show", "run"], exec, 1, "Current operating configuration", h_show_running));
     t.push(def(&["show", "startup-config"], exec, 1, "Startup configuration", h_show_startup));
@@ -796,6 +797,12 @@ fn h_nat_pool_eos(s: &mut CliSession, a: &CmdArgs) -> String {
 
 fn h_show_version(s: &mut CliSession, _a: &CmdArgs) -> String {
     show::show_version(&lock(&s.state))
+}
+
+/// `show inventory` — see `show::show_inventory` for the per-flavour
+/// contract (ntc-templates shapes Molecule parses).
+fn h_show_inventory(s: &mut CliSession, _a: &CmdArgs) -> String {
+    show::show_inventory(&lock(&s.state))
 }
 
 fn h_show_running(s: &mut CliSession, _a: &CmdArgs) -> String {
@@ -3504,5 +3511,101 @@ mod tests {
         let help = s.handle_line("terminal ?");
         assert!(help.contains("width"), "help lists width: {}", help);
         assert!(help.contains("length"), "help lists length: {}", help);
+    }
+
+    #[test]
+    fn eos_show_inventory_shape_and_serial_agrees_with_show_version() {
+        let mut s = session(Flavour::Eos);
+        let serial = lock(&s.state).serial.clone();
+        let out = s.handle_line("show inventory");
+        // ntc arista_eos template shape: System header, Model section,
+        // PID/DESCR lines, HW line, VID/SN/date row.
+        assert!(out.starts_with("System DRN-7050X\n"), "header: {}", out);
+        assert!(out.contains("      Model\n"), "model section: {}", out);
+        assert!(out.contains("      Description\n"), "descr header: {}", out);
+        assert!(out.contains("      DRN-7050X\n"), "pid line: {}", out);
+        assert!(
+            out.contains("      Drones DRN-7050X Chassis\n"),
+            "descr line: {}",
+            out
+        );
+        assert!(out.contains("      HW: 01.01\n"), "hw line: {}", out);
+        // The date row carries the live serial, and the serial is the same
+        // value `show version` prints (one source of truth).
+        let last = out.lines().last().unwrap_or("");
+        let parts: Vec<&str> = last.split_whitespace().collect();
+        assert_eq!(parts.len(), 3, "date row: {}", last);
+        assert_eq!(parts[0], "1.0");
+        assert_eq!(parts[1], serial);
+        assert_eq!(parts[2].len(), 10, "YYYY-MM-DD: {}", parts[2]);
+        assert_eq!(&parts[2][4..5], "-");
+        assert_eq!(&parts[2][7..8], "-");
+        let version = s.handle_line("show version");
+        assert!(
+            version.contains(&format!("Serial number:       {}", serial)),
+            "show version serial: {}",
+            version
+        );
+    }
+
+    #[test]
+    fn iosxe_show_inventory_classic_cisco_shape() {
+        let mut s = session(Flavour::Iosxe);
+        let serial = lock(&s.state).serial.clone();
+        let out = s.handle_line("show inventory");
+        // Exactly the classic Cisco two-line shape the Molecule worker's
+        // test expects (NAME/DESCR + PID/VID/SN).
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "two lines: {}", out);
+        assert_eq!(
+            lines[0],
+            "NAME: \"Chassis\", DESCR: \"Drones DRN-9300 Chassis\""
+        );
+        assert_eq!(
+            lines[1],
+            format!("PID: DRN-9300, VID: 1.0, SN: {}", serial)
+        );
+        // Serial agrees with `show version`'s Processor board ID.
+        let version = s.handle_line("show version");
+        assert!(
+            version.contains(&format!("Processor board ID {}", serial)),
+            "show version serial: {}",
+            version
+        );
+    }
+
+    #[test]
+    fn show_inventory_serial_is_stable_for_same_data_dir() {
+        // Serial is seeded from the data-dir path hash, so two routers
+        // started on the same data dir report the same serial (Molecule
+        // compareBaseline needs facts stable across runs).
+        let mut a = session(Flavour::Eos);
+        let mut b = session(Flavour::Eos);
+        let serial_a = lock(&a.state).serial.clone();
+        let serial_b = lock(&b.state).serial.clone();
+        assert_eq!(serial_a, serial_b);
+        assert!(a.handle_line("show inventory").contains(&serial_a));
+        assert!(b.handle_line("show inventory").contains(&serial_b));
+        let mut ios_a = session(Flavour::Iosxe);
+        let mut ios_b = session(Flavour::Iosxe);
+        assert_eq!(
+            lock(&ios_a.state).serial,
+            lock(&ios_b.state).serial
+        );
+        assert!(ios_a
+            .handle_line("show inventory")
+            .contains(&lock(&ios_a.state).serial.clone()));
+        assert!(ios_b
+            .handle_line("show inventory")
+            .contains(&lock(&ios_b.state).serial.clone()));
+    }
+
+    #[test]
+    fn show_inventory_abbreviates_and_helps() {
+        let mut s = session(Flavour::Eos);
+        let out = s.handle_line("show inv");
+        assert!(out.contains("DRN-7050X"), "abbreviation: {}", out);
+        let help = s.handle_line("show ?");
+        assert!(help.contains("inventory"), "help lists inventory: {}", help);
     }
 }

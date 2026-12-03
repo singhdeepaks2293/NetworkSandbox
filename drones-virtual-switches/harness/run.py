@@ -46,6 +46,7 @@ GOLDEN_DIR = REPO / "tests" / "golden"
 
 EOS_CMDS = [
     "show version",
+    "show inventory",
     "show ip interface brief",
     "show interfaces",
     "show ip route",
@@ -84,6 +85,10 @@ GOLDEN_NOTES = {
     "show version": "[VENDOR] block layout and field names per docs/research/*.md; "
     "[MEASURED] memory numbers (from /proc/meminfo), serial/MAC (derived from "
     "the data-dir path hash), uptime.",
+    "show inventory": "[VENDOR] EOS System/Model table per the ntc-templates "
+    "arista_eos template; IOS-XE classic NAME/DESCR + PID/VID/SN per the ntc "
+    "cisco_ios template. [MEASURED] serial (data-dir path hash, same value as "
+    "show version), EOS date row (process start date, normalised by the harness).",
     "show ip interface brief": "[VENDOR] column layout per research; [MEASURED] MTU/owner "
     "columns and the EOS `up` default for unassigned interfaces (admin-up-by-"
     "default is the documented approximation — see docs/fidelity-matrix.md).",
@@ -164,6 +169,11 @@ def normalise(text: str, cmd: str) -> str:
     # Clock output (whole line is the time).
     if cmd == "show clock":
         out = re.sub(r".*", "<CLOCK>", out, count=1)
+    # `show inventory` (EOS): the date row is the process start date, so
+    # it changes across days; the serial is data-dir dependent but fixed
+    # for the harness workdir, like show version's.
+    if cmd == "show inventory":
+        out = re.sub(r"\d{4}-\d{2}-\d{2}", "<DATE>", out)
     # BGP summary rows: MsgRcvd/MsgSent grow with uptime; Up/Down too.
     # Keep AS, TblVer, InQ/OutQ, state and PfxRcd; blank the volatile
     # counters. EOS rows have no TblVer column; IOS rows do, so the

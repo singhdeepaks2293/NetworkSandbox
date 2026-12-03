@@ -210,3 +210,32 @@ Length/Width are live values. The EOS `terminal width` maximum is
 0–32767 by the documented `terminal length` range plus the values
 Arista's own clients send; the 4.17 manual states no separate width
 range.
+
+## 9. Inventory (EXEC)
+
+Added 2026-12-03 (Molecule issue #11, user picked "Drones implements"):
+Molecule's `inventory.collect` runs `show version`, `show inventory`,
+`show ip interface brief`. Version and ip-brief already worked; `show
+inventory` returned `% Invalid input` on both flavours, so the
+capability closed `COMMAND_REJECTED`. The worker parses the output with
+`parse_show_inventory` (`SN:` for serial, `PID:` for model) and with
+the ntc-templates 9.4.1 templates Molecule seeds in migration v19
+(`tmpl_builtin_eos_show_inventory`, `tmpl_builtin_ios-xe_show_inventory`).
+
+| Command | EOS | IOS-XE | Status |
+|---|---|---|---|
+| `show inventory` | Arista `System` / `Model` table per the ntc arista_eos template: `System <model>` header, `Model` section, PID and DESCR lines, an `HW:` line, then a `VID SN date` row. The template's state machine requires that exact order — a bare `System` line, or HW/SN/date on one line, does not parse (verified against textfsm). | Classic Cisco two lines: `NAME: "Chassis", DESCR: "Drones DRN-9300 Chassis"` + `PID: DRN-9300, VID: 1.0, SN: <serial>` per the ntc cisco_ios template. | REAL |
+
+Serial and model are the same values `show version` prints (serial is
+the data-dir path hash, stable across restarts of the same data dir;
+model is DRN-7050X / DRN-9300), so the facts agree across commands.
+The EOS date row carries the date the router process started — a
+virtual device has no manufacture date, and inventing one would be
+fake data. VID is 1.0 on both flavours (the Molecule worker test's
+expected shape).
+
+Known limits: only the Chassis entry is listed — the virtual router
+has no FRUs (no power supplies, fans or modules), so no other entries
+exist to report; never invent them. The EOS `System <model>` first
+line is template-required (the ntc template's Start rule needs a token
+after `System`); the model is the natural token.

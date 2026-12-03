@@ -104,6 +104,62 @@ pub fn show_version(st: &RouterState) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// show inventory
+// ---------------------------------------------------------------------------
+
+/// `show inventory` — hardware inventory, one Chassis entry.
+///
+/// Contract (Molecule issue #11, Drones implements): the output must parse
+/// under the ntc-templates 9.4.1 templates Molecule seeds in migration v19
+/// (`tmpl_builtin_eos_show_inventory`, `tmpl_builtin_ios-xe_show_inventory`)
+/// and under the Molecule worker's `parse_show_inventory` regexes
+/// (`SN: <serial>`, `PID: <model>` fallback). Serial is `st.serial` — the
+/// same value `show version` prints (data-dir path hash, stable across
+/// restarts of the same data dir) — and model is the flavour model
+/// (DRN-7050X / DRN-9300), so the facts agree across commands.
+///
+/// EOS: Arista `System` / `Model` table per the ntc arista_eos template —
+/// a `System <model>` header line, a `Model` section, PID and DESCR lines,
+/// an `HW:` line, then a `VID SN date` row. The template's state machine
+/// requires that exact order (a bare `System` line, or HW/SN/date on one
+/// line, does not parse — verified against textfsm 1.x). The date row
+/// carries the date this router process started: a virtual device has no
+/// manufacture date, and inventing one would be fake data.
+///
+/// IOS-XE: classic Cisco `NAME: "Chassis", DESCR: ...` + `PID: ..., VID:
+/// 1.0, SN: ...` (VID 1.0 matches the Molecule worker test's expected
+/// shape). Only the Chassis entry is listed on both flavours: the virtual
+/// router has no FRUs (no power supplies, fans or modules), so no other
+/// entries exist to report — never invent them.
+pub fn show_inventory(st: &RouterState) -> String {
+    match st.flavour {
+        Flavour::Eos => {
+            let mut out = String::new();
+            out.push_str(&format!("System {}\n", st.flavour.model()));
+            out.push_str("      Model\n");
+            out.push_str(&format!("      {}\n", "-".repeat(57)));
+            out.push_str("      Description\n");
+            out.push_str(&format!("      {}\n", "-".repeat(57)));
+            out.push_str(&format!("      {}\n", st.flavour.model()));
+            out.push_str(&format!("      Drones {} Chassis\n", st.flavour.model()));
+            out.push_str("      HW: 01.01\n");
+            out.push_str(&format!(
+                "      1.0 {} {}\n",
+                st.serial,
+                syslog::iso_date(st.started_unix)
+            ));
+            out
+        }
+        Flavour::Iosxe => format!(
+            "NAME: \"Chassis\", DESCR: \"Drones {} Chassis\"\nPID: {}, VID: 1.0, SN: {}\n",
+            st.flavour.model(),
+            st.flavour.model(),
+            st.serial
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // show running-config / startup-config
 // ---------------------------------------------------------------------------
 
