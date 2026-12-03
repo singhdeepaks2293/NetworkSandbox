@@ -1,0 +1,14 @@
+Drones IOS-XE-flavour Software, Version 0.1.0
+Drones IOS Software [Drones], DRN-9300 Software (DRN9300-DRONES-M), Version 0.1.0, RELEASE SOFTWARE
+Technical Support: https://www.drones.example/support
+Copyright (c) <YEAR> by Drones
+
+Drones lab-rtr uptime is <UPTIME>
+System returned to ROM by reload (emulated)
+System image file is "flash:drones-iosxe-0.1.0.bin"
+
+Drones DRN-9300 (revision 1.0) with <MEM>K bytes of memory.
+Processor board ID DRN93000000001
+2 GigabitEthernet interfaces
+1 Loopback interfaces
+Configuration register is 0x2102

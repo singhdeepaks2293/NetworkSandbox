@@ -1,0 +1,10 @@
+# Build output (anchored: only the workspace-root target dir).
+/target
+
+# Editor / OS artefacts.
+*.swp
+.DS_Store
+
+# Local lab state (the daemon's default socket/config paths live
+# under /run and /tmp, not here; these are only for ad-hoc runs).
+/lab-state/

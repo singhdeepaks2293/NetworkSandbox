@@ -1,0 +1,13 @@
+[package]
+name = "router-iosxe"
+version = "0.1.0"
+edition = "2021"
+description = "IOS-XE-flavour router daemon (DRN-9300)"
+license = "MIT"
+
+[dependencies]
+router-core = { path = "../router-core" }
+
+[[bin]]
+name = "router-iosxe"
+path = "src/main.rs"

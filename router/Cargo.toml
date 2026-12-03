@@ -1,0 +1,10 @@
+[workspace]
+members = ["crates/router-core", "crates/router-eos", "crates/router-iosxe"]
+resolver = "2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,9 @@
+# Build context for the Dockerfiles: only Cargo.toml, Cargo.lock and
+# crates/ are COPYed (see Dockerfile.eos / Dockerfile.iosxe), so
+# only the build output and VCS metadata are excluded. Anchored
+# patterns only — a bare `target` or `data` pattern would also match
+# nested directories of the same name.
+# (tests/ and examples/ are small and stay in the context so a future
+# Dockerfile COPY of them cannot silently break.)
+/target
+/.git

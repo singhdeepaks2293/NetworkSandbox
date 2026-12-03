@@ -1,0 +1,13 @@
+[package]
+name = "router-eos"
+version = "0.1.0"
+edition = "2021"
+description = "EOS-flavour router daemon (DRN-7050X)"
+license = "MIT"
+
+[dependencies]
+router-core = { path = "../router-core" }
+
+[[bin]]
+name = "router-eos"
+path = "src/main.rs"

@@ -1,0 +1,11 @@
+# Lab host container: a plain Linux box on the management network with
+# an SSH client, ping and Python, for driving the routers from inside
+# the lab (e.g. `telnet eos-router-1 2200` for the CLI).
+#
+# UNVERIFIED: no Docker is available in the sandbox, so this image
+# has never been built or run — see README.md.
+FROM debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends openssh-client iputils-ping python3 telnet \
+ && rm -rf /var/lib/apt/lists/*
+CMD ["sleep", "infinity"]

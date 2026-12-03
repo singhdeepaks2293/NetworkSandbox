@@ -1,0 +1,25 @@
+# Router — IOS-XE flavour (Drones DRN-9300).
+# Multi-stage: Rust builder, then a slim Debian runtime with only the
+# binary. No secrets are baked in: the startup-config lives in the
+# /data volume, created on first boot.
+#
+# UNVERIFIED: no Docker is available in the sandbox, so this image
+# has never been built or run — see README.md.
+FROM rust:1.100-bookworm AS builder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release --bin router-iosxe
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /src/target/release/router-iosxe /usr/local/bin/router-iosxe
+RUN mkdir -p /data /run/router
+# CLI over TCP (telnet-style) and SNMP. The container runs as root so
+# the dataplane can open AF_PACKET sockets and the SNMP agent can bind
+# UDP 161; this is a lab appliance, not a production service.
+EXPOSE 2201 161/udp
+ENTRYPOINT ["/usr/local/bin/router-iosxe"]
+CMD ["daemon", "--tcp", "2201", "--config", "/data/iosxe-router-1/startup-config"]

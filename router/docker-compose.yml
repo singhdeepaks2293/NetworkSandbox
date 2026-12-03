@@ -1,0 +1,61 @@
+# Router — two-flavour lab compose.
+#
+#   docker compose up --build
+#
+# Services: eos-router-1 (CLI TCP 2200, SNMP UDP 1161) and
+# iosxe-router-1 (CLI TCP 2201, SNMP UDP 1162), plus one Linux lab
+# host on the management network for driving the routers. The two
+# routers share the `router-lab` bridge network, so real OSPF/BGP
+# frames flow between their dataplane interfaces. Configs persist in
+# the `router-configs` named volume (one startup-config per router).
+#
+# UNVERIFIED: no Docker is available in the sandbox, so this compose
+# file has never been run — see README.md. Do not assume it works
+# until it has been tried on a host with Docker.
+services:
+  eos-router-1:
+    build:
+      context: .
+      dockerfile: Dockerfile.eos
+    container_name: router-eos-router-1
+    cap_add:
+      - NET_RAW
+    ports:
+      - "2200:2200"
+      - "1161:161/udp"
+    volumes:
+      - router-configs:/data
+      - ./examples/eos-lab.conf:/first-boot/eos-lab.conf:ro
+    networks:
+      - router-lab
+
+  iosxe-router-1:
+    build:
+      context: .
+      dockerfile: Dockerfile.iosxe
+    container_name: router-iosxe-router-1
+    cap_add:
+      - NET_RAW
+    ports:
+      - "2201:2201"
+      - "1162:161/udp"
+    volumes:
+      - router-configs:/data
+      - ./examples/iosxe-lab.conf:/first-boot/iosxe-lab.conf:ro
+    networks:
+      - router-lab
+
+  lab-host:
+    build:
+      context: .
+      dockerfile: Dockerfile.host
+    container_name: router-lab-host
+    networks:
+      - router-lab
+
+volumes:
+  router-configs:
+
+networks:
+  router-lab:
+    driver: bridge

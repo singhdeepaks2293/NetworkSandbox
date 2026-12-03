@@ -1,0 +1,27 @@
+[package]
+name = "router-core"
+version = "0.1.0"
+edition = "2021"
+description = "Real two-flavour router core (EOS-flavour + IOS-XE-flavour), pure Rust, libc only"
+license = "MIT"
+
+[dependencies]
+libc = "0.2"
+
+# The interop suite lives at the workspace root (`router/tests/`)
+# because it covers the whole workspace, not just this crate.
+[[test]]
+name = "interop"
+path = "../../tests/interop.rs"
+
+# The SNMP trap suite lives at the workspace root for the same reason.
+[[test]]
+name = "traps"
+path = "../../tests/traps.rs"
+
+# The IPsec proof suite (two-router IKEv2/ESP, both flavours and
+# cross-flavour) lives at the workspace root for the same reason.
+[[test]]
+name = "ipsec"
+path = "../../tests/ipsec.rs"
+
