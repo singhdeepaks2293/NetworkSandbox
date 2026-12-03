@@ -1,0 +1,7 @@
+# GOLDEN: eos show access-lists
+# Captured from the built binaries against a live two-router lab
+# (EOS 10.0.0.1/30 <-> IOS-XE 10.0.0.2/30, OSPF area 0, BGP 65001/65002,
+# DRONES_TIMER_SCALE=0.1). Volatile values are normalised by
+# harness/run.py before diffing.
+# [VENDOR] empty-list form per research; [MEASURED] exact rendering of an empty list.
+No access lists configured.

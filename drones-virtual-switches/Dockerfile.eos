@@ -1,0 +1,23 @@
+# Drones virtual router — EOS flavour (DRN-7050X)
+# Multi-stage: Rust builder, then a slim Debian runtime with only the binary.
+# No secrets are baked in: the SSH host key and startup-config live in the
+# /data volume, created on first boot. Default lab credentials (admin /
+# droneslab) are seeded by the binary only when no users are configured;
+# change them for any non-lab use.
+FROM rust:1.100-bookworm AS builder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release --bin drones-eos-router
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /src/target/release/drones-eos-router /usr/local/bin/drones-eos-router
+COPY docker/entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+# SSH (lab) and SNMP. The container runs as root so the SNMP agent can bind
+# UDP 161; this is a lab appliance, not a production service.
+EXPOSE 2222 161/udp
+ENTRYPOINT ["/entrypoint.sh", "drones-eos-router"]

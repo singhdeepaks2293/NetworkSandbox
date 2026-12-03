@@ -1,0 +1,64 @@
+# GOLDEN: eos show running-config
+# Captured from the built binaries against a live two-router lab
+# (EOS 10.0.0.1/30 <-> IOS-XE 10.0.0.2/30, OSPF area 0, BGP 65001/65002,
+# DRONES_TIMER_SCALE=0.1). Volatile values are normalised by
+# harness/run.py before diffing.
+# [VENDOR] section order and keywords per research; [MEASURED] the `! device:` header, `transceiver` default line and exact section order of recorded lines.
+! Command: show running-config
+! device: eos-router-1 (Drones DRN-7050X, Drones EOS-flavour 1.0.0)
+!
+! boot system flash:/drones-eos-1.0.0.swi
+!
+transceiver qsfp default-mode 4x10G
+!
+service routing protocols model multi-agent
+!
+hostname eos-router-1
+!
+no aaa root
+!
+username admin privilege 15 role network-admin secret sha512 sha256$admin$8b1b049ec2d935d65354714e1d01bf0ed59af9eccf964f7d6b70f1191b7d0ec9
+!
+interface Ethernet1
+   no switchport
+   ip address 10.0.0.1/30
+   lldp transmit
+   lldp receive
+   no shutdown
+!
+interface Ethernet2
+   switchport
+   no shutdown
+!
+interface Management1
+   no switchport
+   no shutdown
+!
+interface Loopback0
+   no switchport
+   ip address 10.1.0.1/32
+   no shutdown
+!
+ip routing
+!
+ip route 192.168.1.0/24 10.0.0.2
+!
+router ospf 1
+   router-id 10.1.0.1
+   network 10.0.0.0/30 area 0
+!
+router bgp 65001
+   router-id 10.1.0.1
+   neighbor 10.0.0.2 remote-as 65002
+   neighbor 10.0.0.2 description iosxe-router-1
+   address-family ipv4
+      neighbor 10.0.0.2 activate
+      network 10.1.0.1/32
+   exit-address-family
+!
+logging on
+lldp run
+lldp timer 30
+lldp hold-time 120
+!
+end

@@ -1,0 +1,14 @@
+[package]
+name = "drones-iosxe-router"
+version = "1.0.0"
+edition = "2021"
+description = "Drones virtual router, IOS-XE-flavour CLI"
+license = "Apache-2.0"
+
+[[bin]]
+name = "drones-iosxe-router"
+path = "src/main.rs"
+
+[dependencies]
+drones-core = { path = "../drones-core" }
+tokio = { workspace = true }

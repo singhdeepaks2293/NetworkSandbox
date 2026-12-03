@@ -1,0 +1,9 @@
+# Keep the build context (and the image) free of artefacts and lab state.
+# Anchored patterns only — a bare `data` or `data/` would silently drop
+# the configs/ directory and anything else named data.
+target/
+.git/
+**/*.log
+lab-state/
+data-*/
+__pycache__/

@@ -1,0 +1,10 @@
+# Rust build artefacts (never shipped)
+/target/
+# Editor / OS artefacts
+.DS_Store
+*.swp
+# Local lab state (created by harness runs; never shipped)
+lab-state/
+data-*/
+# Python harness venv lives in /tmp (outside the repo); see harness/requirements.txt
+__pycache__/

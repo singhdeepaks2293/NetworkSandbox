@@ -1,0 +1,12 @@
+# GOLDEN: iosxe show lldp neighbors
+# Captured from the built binaries against a live two-router lab
+# (EOS 10.0.0.1/30 <-> IOS-XE 10.0.0.2/30, OSPF area 0, BGP 65001/65002,
+# DRONES_TIMER_SCALE=0.1). Volatile values are normalised by
+# harness/run.py before diffing.
+# [VENDOR] table layout per research; [MEASURED] the table-change time and insert/delete counters (EMULATED discovery via the shared neighbour registry — no LLDP frames on the wire in v1).
+Capability codes:
+    (R) Router, (B) Bridge, (T) Telephone, (C) DOCSIS Cable Device
+    (W) WLAN Access Point, (P) Repeater, (S) Station, (O) Other
+Device ID           Local Intf     Hold-time  Capability      Port ID
+eos-router-1        GigabitEthernet1/0/1120        R               Ethernet1
+Total entries displayed: 1

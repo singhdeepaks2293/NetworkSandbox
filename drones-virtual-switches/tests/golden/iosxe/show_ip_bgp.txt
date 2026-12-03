@@ -1,0 +1,13 @@
+# GOLDEN: iosxe show ip bgp
+# Captured from the built binaries against a live two-router lab
+# (EOS 10.0.0.1/30 <-> IOS-XE 10.0.0.2/30, OSPF area 0, BGP 65001/65002,
+# DRONES_TIMER_SCALE=0.1). Volatile values are normalised by
+# harness/run.py before diffing.
+# [VENDOR] header/status codes per research; [MEASURED] the `*#` marker for routes that lost best-path selection (EOS eBGP AD 200 vs OSPF 110).
+BGP table version is 1, local router ID is 10.2.0.1
+Status codes: s suppressed, d damped, h history, * valid, > best, i - internal, r RIB-failure, S Stale, m multipath, b backup-path, x best-external
+Origin codes: i - IGP, e - EGP, ? - incomplete
+
+   Network          Next Hop            Metric LocPrf Weight Path
+*> 10.1.0.1/32      10.0.0.1           0      100     0      eBGP i
+*> 192.168.1.0/24   10.0.0.1           0      100     0      eBGP i

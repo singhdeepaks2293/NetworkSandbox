@@ -1,0 +1,8 @@
+# GOLDEN: eos show ip ospf neighbor
+# Captured from the built binaries against a live two-router lab
+# (EOS 10.0.0.1/30 <-> IOS-XE 10.0.0.2/30, OSPF area 0, BGP 65001/65002,
+# DRONES_TIMER_SCALE=0.1). Volatile values are normalised by
+# harness/run.py before diffing.
+# [VENDOR] columns (EOS Instance+VRF) and FULL/DR state strings per research; [MEASURED] exact spacing, Dead Time countdown.
+Neighbor ID   Instance  VRF      Pri  State      Dead Time   Address    Interface
+10.2.0.1      1         default  1    FULL/DR    00:00:40    10.0.0.2   Ethernet1

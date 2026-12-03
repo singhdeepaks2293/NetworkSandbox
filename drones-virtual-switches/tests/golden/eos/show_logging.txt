@@ -1,0 +1,36 @@
+# GOLDEN: eos show logging
+# Captured from the built binaries against a live two-router lab
+# (EOS 10.0.0.1/30 <-> IOS-XE 10.0.0.2/30, OSPF area 0, BGP 65001/65002,
+# DRONES_TIMER_SCALE=0.1). Volatile values are normalised by
+# harness/run.py before diffing.
+# [VENDOR] header fields per research; [MEASURED] the log lines themselves (timestamps normalised by the harness).
+Syslog logging: enabled
+    Buffer logging: level debugging
+    Console logging: level errors
+    Persistent logging: disabled
+    Monitor logging: level debugging
+    Synchronous logging: disabled
+    Trap logging: level informational
+    Sequence numbers: disabled
+    Syslog facility: local4
+    Hostname format: Hostname only
+    Repeat logging interval: disabled
+    Repeat messages: disabled
+Facility             Severity        Effective Severity
+-------------------- ------------- ------------------
+aaa                  debugging     debugging
+bgp                  debugging     debugging
+ospf                 debugging     debugging
+sys                  debugging     debugging
+lineproto            debugging     debugging
+MMM DD HH:MM:SS eos-router-1 SYS: %SYS-6-BOOT: Router booted; startup-config loaded
+MMM DD HH:MM:SS eos-router-1 OSPF: %OSPF-5-ADJCHG: Neighbor 10.2.0.1 on Ethernet1: state INIT
+MMM DD HH:MM:SS eos-router-1 BGP: %BGP-5-ADJCHANGE: neighbor 10.0.0.2 Idle -> Connect
+MMM DD HH:MM:SS eos-router-1 OSPF: %OSPF-5-ADJCHG: Neighbor 10.2.0.1 on Ethernet1: state 2-WAY
+MMM DD HH:MM:SS eos-router-1 BGP: %BGP-5-ADJCHANGE: neighbor 10.0.0.2 Connect -> OpenSent
+MMM DD HH:MM:SS eos-router-1 OSPF: %OSPF-5-ADJCHG: Neighbor 10.2.0.1 on Ethernet1: state EXSTART
+MMM DD HH:MM:SS eos-router-1 BGP: %BGP-5-ADJCHANGE: neighbor 10.0.0.2 OpenSent -> OpenConfirm
+MMM DD HH:MM:SS eos-router-1 OSPF: %OSPF-5-ADJCHG: Neighbor 10.2.0.1 on Ethernet1: state EXCHANGE
+MMM DD HH:MM:SS eos-router-1 BGP: %BGP-5-ADJCHANGE: neighbor 10.0.0.2 OpenConfirm -> Established
+MMM DD HH:MM:SS eos-router-1 OSPF: %OSPF-5-ADJCHG: Neighbor 10.2.0.1 on Ethernet1: state LOADING
+MMM DD HH:MM:SS eos-router-1 OSPF: %OSPF-5-ADJCHG: Neighbor 10.2.0.1 on Ethernet1: Full -> Full (DR/BDR elected)

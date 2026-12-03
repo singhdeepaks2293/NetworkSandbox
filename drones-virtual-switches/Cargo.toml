@@ -1,0 +1,14 @@
+[workspace]
+members = [
+    "crates/drones-core",
+    "crates/drones-eos-router",
+    "crates/drones-iosxe-router",
+]
+resolver = "2"
+
+[workspace.dependencies]
+russh = { version = "0.54", default-features = false, features = ["ring", "flate2"] }
+tokio = { version = "1", features = ["full"] }
+
+[profile.release]
+opt-level = 2

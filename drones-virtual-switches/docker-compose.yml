@@ -1,0 +1,77 @@
+# Drones virtual routers — lab compose.
+#
+#   docker compose up --build
+#
+# Services: eos-router-1 (SSH 2222), iosxe-router-1 (SSH 2223), and one
+# Linux lab host on the management network for driving the routers.
+# Configs persist in the `drones-configs` named volume (startup-config +
+# SSH host key per router); the shared neighbour registry lives in
+# `drones-lab-state` (EMULATED peer discovery — no real LLDP/OSPF/BGP
+# frames cross the wire between containers; see docs/architecture.md).
+#
+# Default lab credentials (LAB USE ONLY — change them for any other use):
+#   admin / droneslab
+# They are seeded by the binary only when no users are configured.
+#
+# SNMP is exposed on host UDP 1161 (EOS) / 1162 (IOS-XE), mapped to the
+# containers' UDP 161.
+services:
+  eos-router-1:
+    build:
+      context: .
+      dockerfile: Dockerfile.eos
+    container_name: drones-eos-router-1
+    ports:
+      - "2222:2222"
+      - "1161:161/udp"
+    volumes:
+      - drones-configs:/data
+      - drones-lab-state:/lab-state
+      - ./configs/eos-router-1.cfg:/first-boot/eos-router-1.cfg:ro
+    environment:
+      DRONES_SSH_PORT: "2222"
+      DRONES_SNMP_PORT: "161"
+      DRONES_DATA_DIR: /data/eos-router-1
+      DRONES_REGISTRY_DIR: /lab-state
+      DRONES_FIRST_BOOT_CONFIG: /first-boot/eos-router-1.cfg
+      DRONES_TIMER_SCALE: "1.0"
+    networks:
+      - drones-mgmt
+
+  iosxe-router-1:
+    build:
+      context: .
+      dockerfile: Dockerfile.iosxe
+    container_name: drones-iosxe-router-1
+    ports:
+      - "2223:2223"
+      - "1162:161/udp"
+    volumes:
+      - drones-configs:/data
+      - drones-lab-state:/lab-state
+      - ./configs/iosxe-router-1.cfg:/first-boot/iosxe-router-1.cfg:ro
+    environment:
+      DRONES_SSH_PORT: "2223"
+      DRONES_SNMP_PORT: "161"
+      DRONES_DATA_DIR: /data/iosxe-router-1
+      DRONES_REGISTRY_DIR: /lab-state
+      DRONES_FIRST_BOOT_CONFIG: /first-boot/iosxe-router-1.cfg
+      DRONES_TIMER_SCALE: "1.0"
+    networks:
+      - drones-mgmt
+
+  lab-host:
+    build:
+      context: .
+      dockerfile: Dockerfile.host
+    container_name: drones-lab-host
+    networks:
+      - drones-mgmt
+
+volumes:
+  drones-configs:
+  drones-lab-state:
+
+networks:
+  drones-mgmt:
+    driver: bridge

@@ -1,0 +1,26 @@
+# GOLDEN: eos show snmp
+# Captured from the built binaries against a live two-router lab
+# (EOS 10.0.0.1/30 <-> IOS-XE 10.0.0.2/30, OSPF area 0, BGP 65001/65002,
+# DRONES_TIMER_SCALE=0.1). Volatile values are normalised by
+# harness/run.py before diffing.
+# [VENDOR] counter names per research; [MEASURED] all counters are zero until a live SNMP GET arrives (the agent is real; see README).
+Chassis: DRN7050X751228
+<N> SNMP packets input
+    <N> Bad SNMP version errors
+    <N> Unknown community name
+    <N> Illegal operation for community name supplied
+    <N> Encoding errors
+    <N> Number of requested variables
+    <N> Number of altered variables
+    <N> Get-request PDUs
+    <N> Get-next PDUs
+    <N> Set-request PDUs
+<N> SNMP packets output
+    <N> Too big errors
+    <N> No such name errors
+    <N> Bad value errors
+    <N> General errors
+    <N> Response PDUs
+    <N> Trap PDUs
+SNMP logging: disabled
+SNMP agent enabled
