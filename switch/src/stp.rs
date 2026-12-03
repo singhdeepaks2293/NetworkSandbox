@@ -103,6 +103,9 @@ pub struct PeerInfo {
     pub bpdu: Bpdu,
     /// True when the BPDU was sent by a bridge in the same MST Region.
     pub internal: bool,
+    /// Arrival instant of the stored BPDU (kept for diagnostics / future
+    /// expiry logic; not yet read by the state machine).
+    #[allow(dead_code)]
     pub received: Instant,
     pub expires: Instant,
 }
@@ -228,6 +231,9 @@ pub struct StpState {
     /// Configured MSTIs, keyed by MSTID.
     pub mstis: BTreeMap<u16, Instance>,
     pub debug: bool,
+    /// Monotonic counter of processed STP events (kept for `show` /
+    /// telemetry use; no reader yet).
+    #[allow(dead_code)]
     pub events: u64,
 }
 
@@ -1142,6 +1148,8 @@ pub fn on_config(sw: &mut Switch, port: usize, rx: &Bpdu, now: Instant) -> Outco
         timer_to_duration(rx.max_age.saturating_sub(rx.msg_age))
     };
     // Clamp insane advertised ages so a broken neighbour can't freeze us.
+    // This 5-minute clamp is a local safety bound, NOT a protocol timer
+    // (it is not the STP max-age / RSTP 3×hello expiry above).
     let max_hold = Duration::from_secs(60 * 5);
     let expires = now + hold.min(max_hold);
 
@@ -1622,6 +1630,11 @@ mod tests {
             [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
             PathBuf::from("/tmp/opencode/switch-test/x"),
         );
+        // Tests run with the features they exercise explicitly enabled
+        // (the product default is all features off).
+        let _ = sw.features.enable_with_deps("stp");
+        let _ = sw.features.enable_with_deps("trunking");
+        let _ = sw.features.enable_with_deps("mac-learning");
         sw.features.portfast = true;
         for i in 1..=n {
             sw.add_port(&format!("eth{}", i));
@@ -1637,6 +1650,7 @@ mod tests {
     /// Opt a test bridge into MSTP (the product default is STP until the
     /// feature is enabled).
     fn enable_mstp(sw: &mut Switch) {
+        let _ = sw.features.enable_with_deps("mstp");
         sw.features.mstp = true;
         sw.stp_config.mode = StpMode::Mstp;
     }
@@ -1799,6 +1813,8 @@ mod tests {
             [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
             PathBuf::from("/tmp/opencode/switch-test/x"),
         );
+        let _ = sw.features.enable_with_deps("stp");
+        let _ = sw.features.enable_with_deps("mac-learning");
         sw.features.portfast = true;
         sw.add_port("eth1");
         sw.port_mut(1).unwrap().link_up = true;
@@ -1931,6 +1947,8 @@ mod tests {
                 mac,
                 PathBuf::from("/tmp/opencode/switch-test/region"),
             );
+            let _ = sw.features.enable_with_deps("stp");
+            let _ = sw.features.enable_with_deps("trunking");
             sw.features.portfast = true;
             for i in 1..=2 {
                 sw.add_port(&format!("eth{}", i));
@@ -2045,9 +2063,11 @@ mod tests {
         // without a timer of its own (13.12(e)).  Once the port becomes a
         // normal designated port, the timer must be re-armed or it would stay
         // in Listening forever.
-        let mut pi = PortInfo::default();
-        pi.state = PortState::Listening;
-        pi.transition_at = None;
+        let mut pi = PortInfo {
+            state: PortState::Listening,
+            transition_at: None,
+            ..Default::default()
+        };
         let now = Instant::now();
         let fwd = Duration::from_secs(15);
         update_forwarding(&mut pi, true, false, fwd, now);

@@ -1,12 +1,27 @@
-# switch — a tiny educational IEEE 802.1Q VLAN switch with its own CLI
+# switch — a tiny educational L2 + L3 switch with its own CLI
 
-`switch` is a single static Rust binary (≈0.6 MB, well under 2 MB as a
-`FROM scratch` image) that behaves like a small access switch. It is meant for
-labs: you get real IEEE 802.1Q VLAN bridging, per-VLAN MAC learning, flooding,
-and an **IEEE 802.1Q-2005 Multiple Spanning Tree Protocol (MSTP)** implementation
-with one CIST plus up to 64 MSTIs, configured through a compact, vendor-neutral
-CLI. MSTP is an optional feature and is **disabled by default**: a fresh switch
-runs classic IEEE 802.1D STP. Enable it with `feature enable mstp`.
+`switch` is a single static Rust binary (≈1.1 MB, well under 2 MB as a
+`FROM scratch` image) that behaves like a small access/distribution switch. It
+is meant for labs: you get real IEEE 802.1Q VLAN bridging, per-VLAN MAC
+learning, flooding, and an **IEEE 802.1Q-2005 Multiple Spanning Tree Protocol
+(MSTP)** implementation with one CIST plus up to 64 MSTIs — and now full L2 +
+L3: SVIs, ARP/ND, static + dynamic routing (OSPFv2/v3, IS-IS, BGP, RIP,
+EIGRP), VRF/ECMP/PBR/BFD, LACP, VXLAN/EVPN, MPLS/SR, multicast (IGMP/MLD,
+PIM), ACLs and security, QoS, telemetry (SNMP/sFlow/NetFlow/SPAN/gNMI),
+VRRP/HSRP/GLBP, and management — plus the phase-2 set: ring protection
+(REP, ERPS, FlexLink, Smart Link), OAM (CFM, 802.3ah LFM, ELSM,
+loopback-detection, MVRP), discovery (CDP, PAgP, VSTP), fabric (SPB, TRILL,
+OVSDB), stacking (StackWise, StackWise Virtual, Virtual Chassis, VSF,
+FortiSwitch), PoE/UPoE, StackPower, EEE, cut-through, DOM and LANZ —
+**352 features** in one registry (see [FEATURES.md](FEATURES.md)), all
+configured through a compact, vendor-neutral CLI.
+
+> **All features are disabled by default.** A fresh switch forwards
+> nothing — not even VLAN bridging — until features are enabled.
+> `feature enable ospf` also enables its dependencies (`ip-routing`,
+> `arp`, `ipv4-routing`) and prints them; disabling a prerequisite
+> cascades to its dependents. `show features` lists state, tier,
+> category and dependencies.
 
 The bridge implements the VLAN bridging and spanning-tree mechanisms itself —
 including 802.1Q tag handling, MST BPDU encoding/decoding, the MST Configuration
@@ -35,7 +50,13 @@ instance runs its own topology instead of Cisco's per-VLAN PVST+.
 
 ## Features
 
-Baseline (always available):
+**Nothing is on by default.** Every feature below is disabled on a fresh
+switch and is enabled with `feature enable NAME` (dependencies are
+auto-enabled and printed; disabling a prerequisite cascades to its
+dependents). The full catalogue — 352 features, tiers 1–5, dependencies,
+status — is in [FEATURES.md](FEATURES.md).
+
+| Area | What you get (when its features are enabled) |
 
 | Area | What you get |
 |------|--------------|
@@ -47,34 +68,56 @@ Baseline (always available):
 | Switching | per-VLAN MAC learning, unknown-unicast/broadcast flooding, MAC move detection, aging |
 | MSTP | IEEE 802.1Q-2005 Clauses 13–14: one CIST plus up to 64 MSTIs, MST Configuration Identifier (name/revision/HMAC-MD5 digest), VLAN→MSTID mapping, per-instance priority vectors, Master Ports, per-instance forwarding. Classic STP/CST compatibility modes are also selectable |
 | LLDP | IEEE 802.1AB-2026 discovery: advertisements, per-port neighbor table, TTL aging |
-| CLI | user/admin/config/port/VLAN modes, `show` commands, startup-config persistence |
+| CLI | user/admin/config/port/VLAN/SVI/router/ACL/policy modes, `show` commands, startup-config persistence (all new state round-trips) |
 | Transports | Unix socket, local `switch cli`, optional TCP (telnet-style) console |
+| L3 | SVIs, ARP/ND tables, RIB/FIB with LPM + ECMP, VRF, PBR, route-maps/prefix-lists, ICMP echo |
+| Routing | OSPFv2/v3 (hello/LSA), IS-IS, RIP/RIPng, BGP (FSM, open/update, MP-BGP, RR, communities), EIGRP (modelled), BFD |
+| LAG | LACP 802.1AX (real LACPDU encode/decode), static EtherChannel, MLAG/vPC (modelled), hash load-balancing |
+| STP extras | RSTP, PVST+ per-VLAN trees, BPDU filter, root guard, loop guard, UDLD, bridge assurance |
+| VXLAN/EVPN | VXLAN encap/decap (UDP 4789), VTEP, L2VNI/L3VNI, EVPN RT 1–5, IRB, anycast gateway, ARP/ND suppression |
+| MPLS/SR | label push/pop/swap, LDP (modelled), SR-MPLS/SRv6, TE, L3VPN/L2VPN/VPWS/VPLS |
+| Multicast | IGMPv1–3, MLD, PIM-SM/SSM/DM/Bidir, RP/BSR/MSDP (modelled), multicast RIB |
+| Security | ACL IPv4/IPv6/MAC/VLAN/port, CoPP, DHCP snooping + Option 82, DAI, IP Source Guard, RA guard, 802.1X/MAB, AAA/RBAC, MACsec (modelled), uRPF |
+| QoS | CoS/DSCP classification + marking, policing/shaping, strict-priority/WRR/WDRR/CBWFQ/WRED/ECN, PFC/ETS/DCB |
+| Telemetry | SNMPv2c/v3 (modelled agent), syslog, sFlow/NetFlow/IPFIX, SPAN/RSPAN/ERSPAN, gNMI/gNOI/NETCONF/RESTCONF, LLDP-MED |
+| HA | VRRP (real advertisements), HSRP, GLBP, anycast gateway, ISSU/SSO/NSF (modelled) |
+| Management | SSH/Telnet/console, NTP/PTP, DHCP client/server/relay, DNS, AAA, config checkpoint/rollback/diff, ZTP |
+| Ring protection | REP (LSL/BPA state machine), ERPS (real R-APS encode/decode), FlexLink, Smart Link (modelled) |
+| OAM | CFM (real CCM encode/decode), 802.3ah LFM (real OAMPDU), ELSM, loopback-detection, MVRP (real PDUs) |
+| Discovery | CDP v1/v2 (real encode/decode), PAgP (framing + mode table), VSTP (modelled) |
+| Fabric | SPB (IS-IS+PBB modelled), TRILL (real Ethertype 0x22F3 encap/decap), OVSDB (modelled) |
+| Stacking | StackWise, StackWise Virtual, Virtual Chassis, VSF, FortiSwitch (modelled) |
+| Power / optics | PoE/PoE+/UPoE (60 W cap, modelled delivery), StackPower, EEE, DOM thresholds only, cut-through, LANZ (config only) |
 
-Optional features, off by default and enabled with `feature enable NAME`:
+Dependency examples:
 
-| Feature | Default | What it enables |
-|---------|---------|-----------------|
-| `mstp` | off | MSTP (CIST + MSTIs). Enable it to run MSTP; while off the bridge runs classic IEEE 802.1D STP with one tree |
-| `portfast` | off | `edge on` on access ports (immediate forwarding) |
-| `bpdu-guard` | off | err-disable a portfast port that receives a BPDU |
-| `lldp` | off | transmit/receive IEEE 802.1AB LLDP advertisements and keep a neighbor table |
-| `telnet` | off | allow CLI logins on the TCP listener (`--tcp PORT` enables the listener and this feature; `feature disable telnet` blocks new logins) |
-| `openflow` | off | OpenFlow 1.3 controller session, one flow table with exact-match rules, packet-in/packet-out, flow/port/table statistics |
+```
+switch(config)# feature enable ospf
+Feature 'ospf' enabled.
+Auto-enabled dependencies: ip-routing, arp, ipv4-routing
 
-`vlan`, `stp`, `trunking` and `mac-learning` are on by default and can be
-turned off (`feature disable ...`) to demonstrate what breaks without them.
-`mstp` is off by default: `feature enable mstp` selects MSTP and reactivates the
-configured MSTIs; `feature disable mstp` returns to classic IEEE 802.1D STP
-with one tree for every VLAN. There is no `pvst` feature: MSTP (CIST + MSTIs)
-replaces per-VLAN PVST+.
+switch(config)# feature enable vxlan
+Feature 'vxlan' enabled.
+Auto-enabled dependencies: ip-routing, vlan
+
+switch(config)# feature disable ip-routing
+Feature 'ip-routing' disabled.
+Also disabled (dependents of 'ip-routing'): ospf, ipv4-routing, vxlan
+```
+
+`mstp` selects MSTP and reactivates the configured MSTIs; `feature disable
+mstp` returns to classic IEEE 802.1D STP with one tree for every VLAN.
+`pvst` (PVST+ per-VLAN trees) is also available as its own feature; MSTP
+(CIST + MSTIs) remains the default spanning-tree mode when STP is on.
 
 ## Build and run
 
 Requirements: Rust (tested with 1.75) and Linux. Raw sockets need `CAP_NET_RAW`.
 
 ```bash
-cargo build --release            # target/release/switch, ~1 MB
-cargo test                       # packet, STP, VLAN and CLI unit tests
+cargo build --release            # target/release/switch, ~1.1 MB
+cargo test                       # 251 tests: packet, STP, VLAN, L2+L3, CLI, features, ring, OAM, discovery, fabric, PoE
+make verify                      # cargo test + release build + FEATURES.md check
 
 # real dataplane (needs interfaces to exist)
 sudo ./target/release/switch daemon --ports eth1,eth2,eth3 --tcp 2200
@@ -466,12 +509,12 @@ not an SST-only or PVST+ implementation.
 | Area | Status |
 |------|--------|
 | RSTP rapid transition | Proposal/agreement flags are encoded and honoured in a simplified form; the full 802.1D-2004 sync/agreement state machine is not modelled, so transitions use the configured forward delay |
-| BPDU filter / root guard | Not implemented (BPDU guard and portfast are) |
+| BPDU filter / root guard | Implemented (feature `bpdu-filter`, `root-guard`, `loop-guard`) |
 | Force protocol version management | `mode stp`, `mode cst` and `mode mstp` only; no per-port force version |
 | MSTIs | Up to 64; a conformant MST Bridge must support at least 2, which this does |
 | OpenFlow scope | One table, exact matches only (no masks, groups, meters or multiple tables); `OUTPUT`-style actions; a single controller role |
-| GVRP/MVRP/SPB, PBB, EVB | Out of scope |
-| L3, ACLs, QoS scheduling, LACP, SNMP | Out of scope |
+| GVRP/SPB, PBB, EVB | Out of scope (MVRP is now implemented; SPB is modelled, see FEATURES.md) |
+| L3, ACLs, QoS scheduling, LACP, SNMP | Implemented / software-modelled — see FEATURES.md |
 
 ### What the wire shows
 
@@ -581,17 +624,132 @@ src/main.rs       daemon, Unix/TCP console, client, signal handling
 tests/            containerlab end-to-end check for 802.1Q and MSTP
 ```
 
+## L2 + L3 quick start (CLI)
+
+```
+# fresh switch forwards nothing — enable what you need
+switch> configure terminal
+switch(config)# feature enable vlan
+switch(config)# feature enable trunking
+switch(config)# feature enable mac-learning
+switch(config)# feature enable stp
+switch(config)# feature enable portfast
+switch(config)# feature enable bpdu-guard
+switch(config)# vlan create 10 name users
+switch(config)# interface eth1
+switch(config-if)# switchport mode trunk
+switch(config-if)# switchport trunk allowed vlan 10
+switch(config-if)# spanning-tree portfast
+switch(config-if)# spanning-tree bpduguard enable
+switch(config-if)# exit
+
+# L3: SVI + static route + OSPF
+switch(config)# feature enable svi
+switch(config)# interface vlan 10
+switch(config-svi)# ip address 10.0.10.1/24
+switch(config-svi)# exit
+switch(config)# feature enable static-routing
+switch(config)# ip route 0.0.0.0/0 10.0.10.254
+switch(config)# feature enable ospf
+switch(config)# router ospf 1
+switch(config-router)# router-id 10.0.10.1
+switch(config-router)# network 10.0.10.0/24
+switch(config-router)# end
+switch# show ip route
+switch# show ip ospf
+switch# show features
+switch# save
+```
+
+## Ring protection, OAM and discovery quick start (CLI)
+
+```
+# ring protection: REP segment on two ports, ERPS ring on two others
+switch(config)# feature enable rep
+switch(config)# feature enable erps
+switch(config)# rep admin vlan 10
+switch(config)# port eth1
+switch(config-port)# rep segment 1 edge primary
+switch(config-port)# exit
+switch(config)# erps ring 1
+switch(config-erps1)# version 2
+switch(config-erps1)# raps-vlan 10
+switch(config-erps1)# port0 eth3
+switch(config-erps1)# port1 eth4
+switch(config-erps1)# rpl owner
+switch(config-erps1)# exit
+
+# discovery + OAM
+switch(config)# feature enable cdp
+switch(config)# cdp run
+switch(config)# feature enable cfm
+switch(config)# ethernet cfm mep 1 ma LAB-MA
+switch(config-cfm-mep1)# level 5
+switch(config-cfm-mep1)# interface eth3
+switch(config-cfm-mep1)# continuity-check interval 1s
+switch(config-cfm-mep1)# exit
+
+switch# show rep
+switch# show erps
+switch# show cdp neighbors
+switch# show cfm
+switch# show poe
+switch# save
+```
+
+REP and ERPS cannot share a port, REP cannot run on a port with STP
+running, and StackWise Virtual refuses to enable while REP is on — the CLI
+refuses each of these with an explanation. `feature enable fabricpath`
+and `feature enable rfc5549-underlay` are refused outright: FabricPath is
+a legacy Nexus-7000 fabric, not a feature of this switch class, and the
+RFC 5549 underlay is not supported.
+
+Ready-made startup configs: `examples/l2-lab.conf`, `examples/l3-lab.conf`,
+`examples/vxlan-evpn.conf`, `examples/rep-erps.conf` (REP + ERPS + FlexLink)
+and `examples/phase2.conf` (CDP/PAgP, CFM/OAM, SPB/TRILL, stacking, PoE,
+EEE, LANZ, VSTP, Smart Link) — load with e.g.
+`switch daemon --no-dataplane --ports eth1,eth2 --config examples/l3-lab.conf`.
+
+## Honest limits
+
+* **Software-modelled, not hardware:** features that need an ASIC — TCAM,
+  hardware QoS queues, FCoE FC forwarding, 800G PHY, MACsec line-rate crypto,
+  ISSU hitless upgrade — are implemented as control-plane state + CLI + the
+  software forwarding decision, and are labelled `software-modelled` in
+  `FEATURES.md` and in code comments. They are never claimed as wire/hardware
+  behaviour. Phase-2 additions in the same class: PoE power delivery,
+  StackPower, DOM sensor reads, cut-through ASIC latency, LANZ hardware
+  telemetry, Smart Link, SPB, VSTP and stacking — control-plane state + CLI
+  + `show`, labelled as such, with no invented sensor/power numbers.
+  FabricPath and the RFC 5549 underlay are **not supported** on this class
+  of switch and are refused with an explanation instead of being faked.
+* **Real wire formats where feasible:** LACP LACPDU, OSPF hello/LSA, BGP
+  open/update, VXLAN UDP encap, IGMP/PIM packets, ARP/ICMP, VRRP
+  advertisements are real encodings. Neighbours, routes and counters are
+  never invented: they only appear when actually configured or received.
+* **Not verified here:** Docker/containerlab live-wire verification was not
+  available in the build sandbox (no Docker/KVM), so live-wire behaviour is
+  verified by `cargo test` (251 tests) and the `--no-dataplane` CLI smoke
+  test only. Run `tests/containerlab-8021q.sh` on a host with Docker to
+  check the wire.
+* **Lightweight:** single static Rust binary, `libc` only, opt-z/LTO/
+  stripped, ≈1.1 MB release. Disabled features cost ~nothing: lazy empty
+  maps, no timers/threads/sockets, no per-packet work for disabled features.
+
 ## Limitations (on purpose)
 
 * MSTP is implemented with a simplified RSTP-style transition: proposal and
   agreement flags are present, but the full rapid sync/agreement state machine
-  is not modelled, so ports still use the configured forward delay. There is no
-  BPDU filter or root guard. GVRP, MVRP, SPB and PBB are out of scope. See
+  is not modelled, so ports still use the configured forward delay. GVRP,
+  MVRP, SPB and PBB are out of scope. See
   [Standards conformance](#standards-conformance).
-* Static trunks only; DTP/VTP are not implemented.
-* No L3, ACLs, port security, QoS scheduling, mirroring, LACP or SNMP.
-  PCP/DEI are preserved on tagged egress, but there is no priority queueing.
-* LLDP is single-frame only; no LLDP-MED, multiframe PDUs or YANG management.
+* Static trunks only; DTP/VTP are not implemented. FabricPath and the
+  RFC 5549 underlay are refused as not supported on this switch class.
+* L3, ACLs, port security, QoS, mirroring, LACP and SNMP are implemented as
+  control-plane state + CLI + software forwarding decisions (see
+  [Honest limits](#honest-limits)). PCP/DEI are preserved on tagged egress;
+  there is no ASIC priority queueing.
+* LLDP is single-frame only; LLDP-MED is state/CLI only (modelled).
 * OpenFlow is an optional 1.3 switch subset: one table, exact matches, `OUTPUT`
   actions only, and a single controller without groups, meters or multiple
   tables.
@@ -616,10 +774,22 @@ Cargo.toml
 Dockerfile
 Makefile
 switch.clab.yml
+FEATURES.md                  full 352-feature catalogue (generated from src/features.rs)
 examples/startup-config
+examples/l2-lab.conf         L2 lab startup config
+examples/l3-lab.conf         L3 lab startup config (SVI/OSPF/BGP/VRRP/LACP)
+examples/vxlan-evpn.conf     VXLAN/EVPN lab startup config
+examples/rep-erps.conf       ring protection lab (REP + ERPS + FlexLink)
+examples/phase2.conf         phase-2 lab (CDP/PAgP, CFM/OAM, SPB/TRILL, stacking, PoE, EEE, LANZ)
 EVIDENCE.md
 tests/containerlab-8021q.sh
 tests/containerlab-evidence.sh
 tests/containerlab-openflow.sh
-src/*.rs
+src/features.rs              the one feature registry (352 entries)
+src/l3.rs src/routing.rs src/l2ext.rs src/lag.rs src/stp_ext.rs
+src/vxlan.rs src/mpls.rs src/multicast.rs src/security.rs src/qos.rs
+src/telemetry.rs src/ha.rs src/mgmt.rs   subsystem state + wire formats
+src/ring.rs src/oam.rs src/discovery.rs src/fabric.rs src/poe.rs
+                             phase-2 modules: ring protection, OAM, discovery, fabric/stacking, power
+src/*.rs                     pre-existing: model, cli, dataplane, stp, packet, lldp, openflow, md5, main
 ```

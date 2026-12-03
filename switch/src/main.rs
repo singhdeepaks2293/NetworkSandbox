@@ -10,12 +10,31 @@
 
 mod cli;
 mod dataplane;
+mod discovery;
+mod fabric;
+mod features;
+mod ha;
+mod l2ext;
+mod l3;
+mod lag;
 mod lldp;
 mod md5;
+mod mgmt;
 mod model;
+mod mpls;
+mod multicast;
+mod oam;
 mod openflow;
 mod packet;
+mod poe;
+mod qos;
+mod ring;
+mod routing;
+mod security;
 mod stp;
+mod stp_ext;
+mod telemetry;
+mod vxlan;
 
 use std::env;
 use std::fs;
@@ -243,8 +262,8 @@ fn run_daemon(args: &[String]) {
     };
 
     unsafe {
-        libc::signal(libc::SIGINT, on_signal as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, on_signal as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
 

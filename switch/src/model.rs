@@ -17,7 +17,12 @@ use crate::stp::{self, StpState};
 
 pub const DEFAULT_PRIORITY: u16 = 32768;
 pub const MAX_VLAN_ID: u16 = crate::packet::VLAN_VID_MAX;
+/// FDB ageing, seconds. Cisco default 300 s (report §1 L2-01 —
+/// verify per platform before coding; kept as 300 here).
 pub const DEFAULT_MAC_AGING_SECS: u16 = 300;
+/// IEEE 802.1D/802.1Q spanning-tree timer defaults (report §1 L2-07):
+/// hello 2 s, max age 20 s, forward delay 15 s; MST max hops 20
+/// (report §1 L2-09). These are the IEEE values, not Cisco deviations.
 pub const DEFAULT_HELLO_TIME: u16 = 2;
 pub const DEFAULT_MAX_AGE: u16 = 20;
 pub const DEFAULT_FORWARD_DELAY: u16 = 15;
@@ -230,22 +235,17 @@ impl Vlan {
 // ---------------------------------------------------------------------------
 
 /// Spanning-tree protocol selected for the bridge.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum StpMode {
     /// IEEE 802.1D STP (version 0 configuration/TCN BPDUs).
+    /// Default: MSTP is available through `feature enable mstp`; until
+    /// then the bridge runs classic IEEE 802.1D STP with a single tree.
+    #[default]
     Stp,
     /// IEEE 802.1Q common spanning tree carried in STP BPDUs.
     Cst,
     /// IEEE 802.1Q-2005 Multiple Spanning Tree Protocol.
     Mstp,
-}
-
-impl Default for StpMode {
-    fn default() -> Self {
-        // MSTP is available through `feature enable mstp`; until then the
-        // bridge runs classic IEEE 802.1D STP with a single tree.
-        StpMode::Stp
-    }
 }
 
 impl StpMode {
@@ -621,88 +621,16 @@ pub fn normalize_ifname(input: &str) -> String {
 // ---------------------------------------------------------------------------
 // Feature flags
 // ---------------------------------------------------------------------------
+//
+// The feature registry lives in [`crate::features`]: one static catalogue
+// (322 entries, tiers 1-5, dependencies) and the runtime `Features` flag
+// set.  EVERY feature is DISABLED by default; enabling one auto-enables
+// its dependencies (see `Features::enable_with_deps`) and disabling a
+// prerequisite cascades to its dependents.  This re-export keeps the
+// original `model::Features` path working for existing call sites.
+pub use crate::features::Features;
 
-#[derive(Clone, Debug)]
-pub struct Features {
-    pub vlan: bool,
-    pub stp: bool,
-    pub mstp: bool,
-    pub trunking: bool,
-    pub mac_learning: bool,
-    pub portfast: bool,
-    pub bpdu_guard: bool,
-    pub lldp: bool,
-    pub telnet: bool,
-    pub openflow: bool,
-}
-
-impl Default for Features {
-    fn default() -> Self {
-        Features {
-            vlan: true,
-            stp: true,
-            mstp: false,
-            trunking: true,
-            mac_learning: true,
-            portfast: false,
-            bpdu_guard: false,
-            lldp: false,
-            telnet: false,
-            openflow: false,
-        }
-    }
-}
-
-impl Features {
-    pub fn get(&self, name: &str) -> Option<bool> {
-        match name {
-            "vlan" => Some(self.vlan),
-            "stp" => Some(self.stp),
-            "mstp" => Some(self.mstp),
-            "trunking" => Some(self.trunking),
-            "mac-learning" => Some(self.mac_learning),
-            "portfast" => Some(self.portfast),
-            "bpdu-guard" | "bpduguard" => Some(self.bpdu_guard),
-            "lldp" => Some(self.lldp),
-            "telnet" => Some(self.telnet),
-            "openflow" => Some(self.openflow),
-            _ => None,
-        }
-    }
-
-    pub fn set(&mut self, name: &str, value: bool) -> Result<(), String> {
-        match name {
-            "vlan" => self.vlan = value,
-            "stp" => self.stp = value,
-            "mstp" => self.mstp = value,
-            "trunking" => self.trunking = value,
-            "mac-learning" => self.mac_learning = value,
-            "portfast" => self.portfast = value,
-            "bpdu-guard" | "bpduguard" => self.bpdu_guard = value,
-            "lldp" => self.lldp = value,
-            "telnet" => self.telnet = value,
-            "openflow" => self.openflow = value,
-            _ => return Err(format!("unknown feature '{}'", name)),
-        }
-        Ok(())
-    }
-
-    pub fn names() -> &'static [&'static str] {
-        &[
-            "vlan",
-            "stp",
-            "mstp",
-            "trunking",
-            "mac-learning",
-            "portfast",
-            "bpdu-guard",
-            "lldp",
-            "telnet",
-            "openflow",
-        ]
-    }
-}
-
+// ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 // MAC address table
 // ---------------------------------------------------------------------------
@@ -767,6 +695,35 @@ pub struct Switch {
     pub mac_aging: u16,
     pub lldp: LldpState,
     pub openflow: crate::openflow::OpenFlow,
+    // Lazily-sized subsystem state: all maps are empty until the matching
+    // feature is enabled and configured, so a disabled feature costs
+    // ~nothing (a few empty BTreeMaps on the Switch struct, no timers,
+    // threads or sockets).  See docs in each module.
+    pub l3: crate::l3::L3State,
+    pub routing: crate::routing::RoutingState,
+    pub l2ext: crate::l2ext::L2ExtState,
+    pub lag: crate::lag::LacpState,
+    pub stpext: crate::stp_ext::StpExtState,
+    pub vxlan: crate::vxlan::VxlanState,
+    pub mpls: crate::mpls::MplsState,
+    pub multicast: crate::multicast::MulticastState,
+    pub security: crate::security::SecurityState,
+    pub qos: crate::qos::QosState,
+    pub telemetry: crate::telemetry::TelemetryState,
+    pub ha: crate::ha::HaState,
+    pub mgmt: crate::mgmt::MgmtState,
+    /// Phase 2: ring protection (REP / ERPS / FlexLink / SmartLink).
+    pub ring: crate::ring::RingState,
+    /// Phase 2: OAM (CFM / 802.3ah LFM / ELSM / loop-protect / MVRP).
+    pub oam: crate::oam::OamState,
+    /// Phase 2: neighbour discovery and LAG negotiation (CDP / PAgP / VSTP).
+    pub discovery: crate::discovery::DiscoveryState,
+    /// Phase 2: fabrics and stacking (SPB / TRILL / FabricPath / ACI /
+    /// OVSDB / RFC 5549 underlay / stacking kinds).
+    pub fabric: crate::fabric::FabricState,
+    /// Phase 2: power and physical telemetry (PoE / StackPower / EEE /
+    /// DOM / cut-through / LANZ / DANZ).
+    pub poe_subsystem: crate::poe::PoeSubsystem,
     pub startup_path: PathBuf,
     pub dirty: bool,
     pub uptime: Instant,
@@ -792,6 +749,34 @@ impl Switch {
             mac_aging: DEFAULT_MAC_AGING_SECS,
             lldp: LldpState::default(),
             openflow: crate::openflow::OpenFlow::new(system_mac),
+            l3: crate::l3::L3State::default(),
+            routing: crate::routing::RoutingState::default(),
+            l2ext: crate::l2ext::L2ExtState::default(),
+            lag: crate::lag::LacpState::default(),
+            stpext: crate::stp_ext::StpExtState::default(),
+            vxlan: crate::vxlan::VxlanState::default(),
+            mpls: crate::mpls::MplsState::default(),
+            multicast: crate::multicast::MulticastState::default(),
+            security: crate::security::SecurityState::default(),
+            qos: crate::qos::QosState::default(),
+            telemetry: crate::telemetry::TelemetryState::default(),
+            ha: crate::ha::HaState::default(),
+            mgmt: crate::mgmt::MgmtState::default(),
+            ring: crate::ring::RingState::default(),
+            oam: crate::oam::OamState::default(),
+            discovery: crate::discovery::DiscoveryState::default(),
+            // SpbState / OvsdbState / LanzState have constructors that fill
+            // in their documented defaults (IS-IS timers, OVSDB port 6640,
+            // LANZ notifying mode); use them, not Default.
+            fabric: crate::fabric::FabricState {
+                spb: crate::fabric::SpbState::new(),
+                ovsdb: crate::fabric::OvsdbState::new(),
+                ..Default::default()
+            },
+            poe_subsystem: crate::poe::PoeSubsystem {
+                lanz: crate::poe::LanzState::new(),
+                ..Default::default()
+            },
             startup_path,
             dirty: false,
             uptime: Instant::now(),
@@ -944,8 +929,8 @@ mod tests {
         assert!(s.contains(2) && s.contains(21));
         assert!(!s.contains(4));
         assert_eq!(s.to_string(), "1-3,10,20-22");
-        assert_eq!(VlanSet::parse("0").unwrap_err().len() > 0, true);
-        assert_eq!(VlanSet::parse("30-20").unwrap_err().len() > 0, true);
+        assert!(!VlanSet::parse("0").unwrap_err().is_empty());
+        assert!(!VlanSet::parse("30-20").unwrap_err().is_empty());
         assert_eq!(VlanSet::all().count(), 4094);
     }
 

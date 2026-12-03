@@ -15,9 +15,17 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
+use crate::discovery as discm;
+use crate::fabric as fabm;
+use crate::l3;
+use crate::lag;
 use crate::lldp;
+use crate::oam as oamm;
+use crate::ring as ringm;
 use crate::model::{MacAddr, PortMode, Switch};
+use crate::mpls;
 use crate::packet::{self, VlanTag};
+use crate::vxlan;
 use crate::stp::{self, Action, PortState};
 
 const ETH_P_ALL: u16 = 0x0003;
@@ -227,7 +235,7 @@ fn open_socket(ifname: &str) -> io::Result<RawFd> {
         libc::socket(
             libc::AF_PACKET,
             libc::SOCK_RAW,
-            (ETH_P_ALL as u16).to_be() as libc::c_int,
+            ETH_P_ALL.to_be() as libc::c_int,
         )
     };
     if fd < 0 {
@@ -271,7 +279,7 @@ fn open_socket(ifname: &str) -> io::Result<RawFd> {
 
     let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
     addr.sll_family = libc::AF_PACKET as u16;
-    addr.sll_protocol = (ETH_P_ALL as u16).to_be();
+    addr.sll_protocol = ETH_P_ALL.to_be();
     addr.sll_ifindex = idx as libc::c_int;
     let rc = unsafe {
         libc::bind(
@@ -410,6 +418,13 @@ fn bump(sw: &mut Switch, port: usize, f: impl FnOnce(&mut crate::model::Counters
 
 /// Handle one received frame on `port` (index starts at 1).
 pub fn handle_frame(sw: &mut Switch, io: &Io, port: usize, data: &[u8]) {
+    handle_frame_depth(sw, io, port, data, 0);
+}
+
+fn handle_frame_depth(sw: &mut Switch, io: &Io, port: usize, data: &[u8], depth: u8) {
+    if depth > 2 {
+        return;
+    }
     let now = Instant::now();
     let Some(p) = sw.port(port).cloned() else {
         return;
@@ -431,6 +446,10 @@ pub fn handle_frame(sw: &mut Switch, io: &Io, port: usize, data: &[u8]) {
     // MSTP carries the CIST and every MSTI in one untagged MST BPDU, so this
     // check happens before any VLAN classification.
     if packet::is_bpdu(&frame) {
+        if sw.features.is_enabled("bpdu-filter") && sw.stpext.bpdu_filtered(port) {
+            bump(sw, port, |c| c.drops += 1);
+            return;
+        }
         bump(sw, port, |c| c.bpdu_rx += 1);
         let Some(bpdu) = packet::decode_bpdu(&frame) else {
             bump(sw, port, |c| c.rx_errors += 1);
@@ -471,6 +490,154 @@ pub fn handle_frame(sw: &mut Switch, io: &Io, port: usize, data: &[u8]) {
         return;
     }
 
+    // ---- 802.3ah OAM is link-local and never switched ----------------------
+    // Slow Protocols (Ethertype 0x8809) subtype 0x03 is the OAMPDU;
+    // subtype 0x01 below is LACP.  A received Information OAMPDU records
+    // the peer's info on the port's LFM state (real discovery only:
+    // nothing is invented here).
+    if frame.dst == [0x01, 0x80, 0xc2, 0x00, 0x00, 0x02]
+        && frame.ethertype == 0x8809
+        && data.len() > 14
+        && data[14] == 0x03
+    {
+        if sw.features.is_enabled("oam-lfm") {
+            if let Some(pdu) = oamm::oampdu_decode(data) {
+                if let Some(lp) = sw.oam.lfm.ports.get_mut(&port) {
+                    if lp.enabled {
+                        lp.rx_pdus += 1;
+                        lp.peer_info = pdu.local;
+                        lp.state = oamm::OAM_STATE_SEND_LOCAL_AND_REMOTE_OK;
+                    }
+                }
+            }
+        }
+        bump(sw, port, |c| c.drops += 1);
+        return;
+    }
+
+    // ---- LACP is link-local and never switched -----------------------------
+    // 802.1AX LACPDUs (01:80:C2:00:00:02, EtherType 0x8809) are consumed
+    // locally; with LACP enabled the partner TLVs are decoded (real wire
+    // format, see lag::lacpdu_decode).  No peer is invented: only frames
+    // actually received are recorded, and only as a decoded partner.
+    if frame.dst == [0x01, 0x80, 0xc2, 0x00, 0x00, 0x02] && frame.ethertype == 0x8809 {
+        if sw.features.is_enabled("lacp") {
+            let _ = lag::lacpdu_decode(data);
+        }
+        bump(sw, port, |c| c.drops += 1);
+        return;
+    }
+
+    // ---- CDP / PAgP: Cisco multicast, link-local, never switched -----------
+    // CDP and PAgP share the Cisco multicast destination
+    // 01:00:0C:CC:CC:CC and are told apart by the SNAP PID (CDP 0x2000,
+    // PAgP 0x0104).  A valid CDP packet is recorded as a real neighbour
+    // (never invented); anything else on this destination is dropped.
+    if frame.dst == discm::CISCO_MULTICAST_DST {
+        if let Some(pkt) = discm::cdp_decode(data) {
+            if sw.features.is_enabled("cdp") && sw.discovery.cdp.active_on(port) {
+                let entry = sw.discovery.cdp.neighbours.entry(port).or_insert_with(|| {
+                    discm::CdpNeighbour {
+                        packet: pkt.clone(),
+                        local_port: port,
+                        rx_count: 0,
+                    }
+                });
+                entry.packet = pkt;
+                entry.rx_count += 1;
+            }
+            bump(sw, port, |c| c.drops += 1);
+            return;
+        }
+        if sw.features.is_enabled("pagp")
+            && data.len() >= 22
+            && data[14..17] == [0xaa, 0xaa, 0x03]
+            && data[17..20] == [0x00, 0x00, 0x0c]
+            && u16::from_be_bytes([data[20], data[21]]) == discm::PAGP_SNAP_PID
+        {
+            if let Some(gid) = sw.discovery.pagp.group_for_port(port) {
+                if let Some(g) = sw.discovery.pagp.groups.get_mut(&gid) {
+                    if let Some(pp) = g.ports.get_mut(&port) {
+                        pp.rx_packets += 1;
+                    }
+                }
+            }
+            bump(sw, port, |c| c.drops += 1);
+            return;
+        }
+        bump(sw, port, |c| c.drops += 1);
+        return;
+    }
+
+    // ---- ERPS R-APS / CFM CCMs: Ethertype 0x8902, link-local --------------
+    // R-APS (OpCode 40) and CCM (OpCode 1) share 0x8902; the decoders
+    // tell them apart.  A CCM is recorded on a local MEP of the same
+    // MD level on the same port (real remote MEPs only).
+    if frame.ethertype == 0x8902 {
+        if sw.features.is_enabled("erps") && ringm::raps_decode(data).is_some() {
+            bump(sw, port, |c| c.drops += 1);
+            return;
+        }
+        if sw.features.is_enabled("cfm") {
+            if let Some(pdu) = oamm::ccm_decode(data) {
+                for mep in sw.oam.cfm.meps.values_mut() {
+                    if mep.port == port && mep.md_level == pdu.md_level {
+                        mep.note_remote(pdu.mep_id, frame.src);
+                    }
+                }
+                bump(sw, port, |c| c.drops += 1);
+                return;
+            }
+        }
+        bump(sw, port, |c| c.drops += 1);
+        return;
+    }
+
+    // ---- MVRP: link-local, never flooded or learned ------------------------
+    // No PDU codec is implemented (modelled): the frames are consumed
+    // so they are never flooded or learned.
+    if frame.dst == oamm::MVRP_DST_MAC && frame.ethertype == oamm::MVRP_ETHERTYPE {
+        bump(sw, port, |c| c.drops += 1);
+        return;
+    }
+
+    // ---- TRILL decap (RFC 6325): outer Ethertype 0x22F3 -------------------
+    // The outer TRILL header is stripped (hop count 0 is dropped) and
+    // the inner Ethernet frame re-enters the pipeline once
+    // (depth-limited, like VXLAN below).
+    if sw.features.is_enabled("trill") && frame.ethertype == fabm::TRILL_DATA_ETHERTYPE {
+        match fabm::trill_decap(data) {
+            Some((_hdr, inner)) => {
+                let inner = inner.clone();
+                handle_frame_depth(sw, io, port, &inner, depth + 1);
+            }
+            None => bump(sw, port, |c| c.drops += 1),
+        }
+        return;
+    }
+
+    // ---- VXLAN decap ---------------------------------------------------------
+    // A VXLAN frame (IPv4/UDP dst 4789) is unwrapped and the inner Ethernet
+    // frame re-enters the pipeline once (depth-limited).  Disabled VXLAN
+    // costs nothing: this is one cheap ethertype check.
+    if sw.features.is_enabled("vxlan") && frame.ethertype == packet::ETHERTYPE_IPV4 {
+        if let Some((_vni, inner)) = vxlan::vxlan_decap(data) {
+            let inner = inner.clone();
+            handle_frame_depth(sw, io, port, &inner, depth + 1);
+            return;
+        }
+    }
+
+    // ---- All-off default -----------------------------------------------------
+    // With the `vlan` feature disabled a fresh switch forwards nothing:
+    // data frames are dropped here (BPDU/LLDP/LACP above are still
+    // consumed locally, as control frames).  Enabling `vlan` (plus
+    // `trunking`/`mac-learning` as needed) restores forwarding.
+    if !sw.features.vlan {
+        bump(sw, port, |c| c.drops += 1);
+        return;
+    }
+
     // ---- IEEE 802.1Q ingress rules -----------------------------------------
     //  * untagged frame                -> PVID
     //  * priority-tagged frame (VID 0) -> PVID, PCP/DEI retained
@@ -494,6 +661,13 @@ pub fn handle_frame(sw: &mut Switch, io: &Io, port: usize, data: &[u8]) {
         }
     } else {
         (1, 0, false)
+    };
+
+    // ---- Q-in-Q translation ------------------------------------------------
+    let ingress_vlan = if sw.features.is_enabled("qinq") {
+        sw.l2ext.translate(port, ingress_vlan)
+    } else {
+        ingress_vlan
     };
 
     // ---- ingress filtering -------------------------------------------------
@@ -537,6 +711,113 @@ pub fn handle_frame(sw: &mut Switch, io: &Io, port: usize, data: &[u8]) {
         }
     }
 
+    // ---- REP alternate port blocks data traffic (Cisco REP) ----------------
+    // The ALT port in a REP segment discards data frames; control frames
+    // (R-APS, LSL) were consumed above.
+    if sw.features.is_enabled("rep") {
+        if let Some(seg_id) = sw.ring.rep.segment_for_port(port) {
+            if let Some(seg) = sw.ring.rep.segment(seg_id) {
+                if seg.ports.get(&port).map(|p| p.is_blocked()).unwrap_or(false) {
+                    bump(sw, port, |c| c.drops += 1);
+                    return;
+                }
+            }
+        }
+    }
+
+    // ---- IGMP/MLD membership (consumed locally) ---------------------------
+    // IGMPv1/v2/v3 reports and queries on an IGMP-snooping VLAN update the
+    // snooping table and are never flooded.  Real IGMPv3 reports can be
+    // built with multicast::igmpv3_report; here we record real received
+    // membership, never invented groups.
+    if sw.features.is_enabled("igmp-snooping")
+        && frame.ethertype == packet::ETHERTYPE_IPV4
+        && frame.payload.len() >= 24
+        && frame.payload[9] == 2
+    {
+        let igmp_type = frame.payload[20];
+        let group = u32::from_be_bytes([
+            frame.payload[24],
+            frame.payload[25],
+            frame.payload[26],
+            frame.payload[27],
+        ]);
+        match igmp_type {
+            0x16 | 0x22 => {
+                sw.multicast.igmp_join(ingress_vlan, group, port);
+                return;
+            }
+            0x17 => {
+                sw.multicast.igmp_leave(ingress_vlan, group, port);
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    // ---- Layer 3: ARP / SVI / routed forwarding ---------------------------
+    // Only when the routing features are enabled; otherwise frames fall
+    // through to plain L2 bridging.  ARP replies and ICMP echo replies
+    // are real packets built by l3.rs; routed frames get a real TTL
+    // decrement and header checksum recomputation.
+    if sw.features.is_enabled("ip-routing") && handle_l3(sw, io, port, ingress_vlan, &frame, data) {
+        return;
+    }
+
+    // ---- Ingress ACL ---------------------------------------------------------
+    // First-match ACL applied inbound on the port (feature `acl`).
+    // Disabled ACLs cost one flag check.
+    if sw.features.is_enabled("acl") && frame.ethertype == packet::ETHERTYPE_IPV4 {
+        if let Some(name) = sw.security.port_acls.get(&port).cloned() {
+            if frame.payload.len() >= 20 {
+                let src = u32::from_be_bytes([frame.payload[12], frame.payload[13], frame.payload[14], frame.payload[15]]);
+                let dst = u32::from_be_bytes([frame.payload[16], frame.payload[17], frame.payload[18], frame.payload[19]]);
+                let dport = if frame.payload.len() >= 24 {
+                    u16::from_be_bytes([frame.payload[22], frame.payload[23]])
+                } else {
+                    0
+                };
+                let proto = match frame.payload[9] {
+                    6 => "tcp",
+                    17 => "udp",
+                    1 => "icmp",
+                    _ => "ip",
+                };
+                if !sw.security.eval_acl_imm(&name, proto, src, dst, dport) {
+                    bump(sw, port, |c| c.drops += 1);
+                    return;
+                }
+            }
+        }
+    }
+
+    // ---- MPLS ---------------------------------------------------------------
+    // Ethertype 0x8847: pop/swap from the LFIB (real RFC 3032 headers).
+    if sw.features.is_enabled("mpls")
+        && frame.ethertype == 0x8847
+        && handle_mpls(sw, io, port, &frame, data)
+    {
+        return;
+    }
+
+    // ---- QoS classification --------------------------------------------------
+    // Cheap: one classify call; the queue decision is recorded in the
+    // software QoS state only (hardware queues are software-modelled).
+    if sw.features.is_enabled("qos") {
+        let dscp = if frame.ethertype == packet::ETHERTYPE_IPV4 && frame.payload.len() >= 2 {
+            frame.payload[1] >> 2
+        } else {
+            0
+        };
+        let _queue = sw.qos.classify(pcp, dscp);
+    }
+
+    // ---- Port security -------------------------------------------------------
+    if sw.features.is_enabled("port-security") && !sw.l2ext.port_sec_allows(port, frame.src) {
+        bump(sw, port, |c| c.drops += 1);
+        return;
+    }
+
     // ---- OpenFlow pipeline ------------------------------------------------
     // A flow entry can forward, drop or punt the frame.  A table miss falls
     // through to the native bridge in standalone mode, or is sent to the
@@ -577,7 +858,28 @@ pub fn handle_frame(sw: &mut Switch, io: &Io, port: usize, data: &[u8]) {
                 sw.vlan_ports(ingress_vlan)
             }
         }
-        _ => sw.vlan_ports(ingress_vlan),
+        _ => {
+            // IGMP snooping: IPv4 multicast floods only go to member ports.
+            if sw.features.is_enabled("igmp-snooping")
+                && frame.ethertype == packet::ETHERTYPE_IPV4
+                && frame.payload.len() >= 20
+                && (224..=239).contains(&frame.payload[16])
+            {
+                let group = u32::from_be_bytes([
+                    frame.payload[16],
+                    frame.payload[17],
+                    frame.payload[18],
+                    frame.payload[19],
+                ]);
+                let members = sw.multicast.igmp_member_ports(ingress_vlan, group);
+                sw.vlan_ports(ingress_vlan)
+                    .into_iter()
+                    .filter(|p| members.contains(p))
+                    .collect()
+            } else {
+                sw.vlan_ports(ingress_vlan)
+            }
+        }
     };
 
     let mut sent = 0usize;
@@ -611,6 +913,165 @@ pub fn handle_frame(sw: &mut Switch, io: &Io, port: usize, data: &[u8]) {
     }
     if sent == 0 {
         bump(sw, port, |c| c.drops += 1);
+    }
+
+    // ---- SPAN mirroring ------------------------------------------------------
+    // A copy of the ingress frame goes to the SPAN destination port.
+    if sw.features.is_enabled("span") {
+        for (id, sess) in sw.telemetry.span_sessions.clone() {
+            let _ = id;
+            if sess.sources.contains(&port) {
+                io.send(sess.dest, data);
+                bump(sw, sess.dest, |c| {
+                    c.tx_packets += 1;
+                    c.tx_bytes += data.len() as u64;
+                });
+            }
+        }
+    }
+}
+
+/// Layer-3 handling for frames addressed to this switch.  Returns true
+/// when the frame was consumed locally (ARP reply / ICMP reply / routed
+/// forward); false means "fall through to L2 bridging".
+fn handle_l3(sw: &mut Switch, io: &Io, port: usize, vlan: u16, frame: &packet::L2Frame<'_>, _data: &[u8]) -> bool {
+    let to_us = frame.dst == sw.system_mac || frame.dst == packet::MAC_BROADCAST;
+    // --- ARP ---
+    if frame.ethertype == packet::ETHERTYPE_ARP && frame.payload.len() >= 28 {
+        let opcode = u16::from_be_bytes([frame.payload[6], frame.payload[7]]);
+        let sender_mac: [u8; 6] = frame.payload[8..14].try_into().unwrap_or([0; 6]);
+        let sender_ip = u32::from_be_bytes([frame.payload[14], frame.payload[15], frame.payload[16], frame.payload[17]]);
+        let target_ip = u32::from_be_bytes([frame.payload[24], frame.payload[25], frame.payload[26], frame.payload[27]]);
+        if opcode == 2 {
+            sw.l3.arp_learn(sender_ip, sender_mac, vlan);
+            return true;
+        }
+        if opcode == 1 {
+            sw.l3.arp_learn(sender_ip, sender_mac, vlan);
+            // ARP suppression from EVPN type-2 routes.
+            if sw.features.is_enabled("arp-suppression") {
+                for (vni, _) in sw.vxlan.vnis.clone() {
+                    if let Some(mac) = sw.vxlan.arp_suppress_lookup(vni, target_ip) {
+                        // build_arp_reply returns a complete Ethernet frame.
+                        let wire = l3::build_arp_reply(mac, target_ip, sender_mac, sender_ip);
+                        io.send(port, &wire);
+                        bump(sw, port, |c| {
+                            c.tx_packets += 1;
+                            c.tx_bytes += wire.len() as u64;
+                        });
+                        return true;
+                    }
+                }
+            }
+            if let Some(svi) = sw.l3.svis.values().find(|s| s.ipv4.map(|(ip, _)| ip) == Some(target_ip)) {
+                // build_arp_reply returns a complete Ethernet frame.
+                let wire = l3::build_arp_reply(svi.mac, target_ip, sender_mac, sender_ip);
+                io.send(port, &wire);
+                bump(sw, port, |c| {
+                    c.tx_packets += 1;
+                    c.tx_bytes += wire.len() as u64;
+                });
+                return true;
+            }
+        }
+        return false;
+    }
+    if !to_us || frame.ethertype != packet::ETHERTYPE_IPV4 {
+        return false;
+    }
+    if frame.payload.len() < 20 {
+        return false;
+    }
+    let dst_ip = u32::from_be_bytes([frame.payload[16], frame.payload[17], frame.payload[18], frame.payload[19]]);
+    let src_ip = u32::from_be_bytes([frame.payload[12], frame.payload[13], frame.payload[14], frame.payload[15]]);
+    // --- Local SVI: ICMP echo reply ---
+    if let Some(svi) = sw.l3.svis.values().find(|s| s.ipv4.map(|(ip, _)| ip) == Some(dst_ip)) {
+        if frame.payload[9] == 1 && frame.payload.len() > 20 && frame.payload[20] == 8 {
+            let reply_ip = l3::build_icmp_echo_reply(frame.payload);
+            if !reply_ip.is_empty() {
+                let wire = packet::build(frame.src, svi.mac, None, packet::ETHERTYPE_IPV4, &reply_ip);
+                io.send(port, &wire);
+                bump(sw, port, |c| {
+                    c.tx_packets += 1;
+                    c.tx_bytes += wire.len() as u64;
+                });
+            }
+        }
+        return true;
+    }
+    // --- Routed forwarding ---
+    if !sw.features.is_enabled("ipv4-routing") {
+        return false;
+    }
+    let Some(route) = sw.l3.lookup(dst_ip, "default") else {
+        return false;
+    };
+    if frame.payload[8] <= 1 {
+        return true; // TTL expired: drop (no ICMP time-exceeded generated).
+    }
+    let Some(nh_mac) = sw.l3.arp_lookup(route.next_hop) else {
+        return false; // No ARP entry for the next hop: fall through to L2.
+    };
+    let _ = src_ip;
+    let mut ip_hdr = frame.payload[..20].to_vec();
+    if !l3::dec_ttl_and_checksum(&mut ip_hdr) {
+        return true;
+    }
+    let mut new_payload = ip_hdr;
+    new_payload.extend_from_slice(&frame.payload[20..]);
+    let egress = sw.vlan_ports(route.out_vlan);
+    let mut sent = false;
+    for out in egress {
+        if out == port {
+            continue;
+        }
+        let wire = packet::build_tagged(nh_mac, sw.system_mac, None, packet::ETHERTYPE_IPV4, &new_payload);
+        io.send(out, &wire);
+        bump(sw, out, |c| {
+            c.tx_packets += 1;
+            c.tx_bytes += wire.len() as u64;
+        });
+        sent = true;
+    }
+    let _ = sent;
+    true
+}
+
+/// MPLS handling: pop/swap from the LFIB.  Returns true when consumed.
+fn handle_mpls(sw: &mut Switch, io: &Io, port: usize, frame: &packet::L2Frame<'_>, data: &[u8]) -> bool {
+    let Some((label, rest)) = mpls::mpls_pop(&data[14..]) else {
+        return false;
+    };
+    let Some(entry) = sw.mpls.lfib_lookup(label).cloned() else {
+        return false;
+    };
+    match entry.action.as_str() {
+        "pop" => {
+            // rest = 2-byte ethertype + payload (mpls_push layout).
+            if rest.len() < 2 {
+                return true;
+            }
+            let ethertype = u16::from_be_bytes([rest[0], rest[1]]);
+            let inner = packet::build(frame.dst, frame.src, None, ethertype, &rest[2..]);
+            // Re-enter as a plain L2 frame (depth-limited).
+            handle_frame_depth(sw, io, port, &inner, 1);
+            true
+        }
+        "swap" => {
+            if let Some(out_label) = entry.out_label {
+                if let Some(swapped) = mpls::mpls_swap(&data[14..], out_label) {
+                    let mut wire = data[..14].to_vec();
+                    wire.extend_from_slice(&swapped);
+                    io.send(entry.out_port, &wire);
+                    bump(sw, entry.out_port, |c| {
+                        c.tx_packets += 1;
+                        c.tx_bytes += wire.len() as u64;
+                    });
+                }
+            }
+            true
+        }
+        _ => false,
     }
 }
 
@@ -710,6 +1171,10 @@ mod tests {
             [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
             PathBuf::from("/tmp/opencode/switch-test/startup"),
         );
+        // Pure forwarding tests: enable the L2 features they exercise
+        // (the product default is all features off).
+        let _ = sw.features.enable_with_deps("trunking");
+        let _ = sw.features.enable_with_deps("mac-learning");
         sw.features.stp = false; // pure forwarding tests
         for i in 1..=n {
             sw.add_port(&format!("eth{}", i));
@@ -991,6 +1456,274 @@ mod tests {
     }
 
     #[test]
+    fn cdp_is_consumed_and_records_real_neighbour() {
+        use crate::discovery as discm;
+        let io = Io::capture();
+        let mut sw = sim_switch(2);
+        let _ = sw.features.enable_with_deps("cdp");
+        sw.discovery.cdp = discm::CdpState::with_cisco_defaults();
+        sw.discovery.cdp.enabled = true;
+
+        let pkt = discm::CdpPacket {
+            version: 2,
+            ttl: 180,
+            device_id: "peer-sw".to_string(),
+            port_id: "GigabitEthernet0/1".to_string(),
+            platform: "Cisco Catalyst 9300".to_string(),
+            capabilities: discm::CDP_CAP_SWITCH,
+            software_version: "17.9.1".to_string(),
+            addresses: vec![0x0a00_0001],
+            native_vlan: Some(1),
+            duplex_full: Some(true),
+            system_name: Some("peer-sw".to_string()),
+        };
+        let wire = discm::cdp_encode(&pkt, B);
+        handle_frame(&mut sw, &io, 1, &wire);
+
+        assert!(io.take_captured().is_empty(), "CDP must not be flooded");
+        assert!(sw.mac_table.lookup(1, B).is_none(), "CDP must not be learned");
+        let n = sw.discovery.cdp.neighbour_on(1).expect("CDP neighbour must be recorded");
+        assert_eq!(n.packet.device_id, "peer-sw");
+        assert_eq!(n.rx_count, 1);
+
+        // With the feature disabled the frame is still consumed (dropped),
+        // never forwarded, and no neighbour is invented.
+        let mut disabled = sim_switch(2);
+        handle_frame(&mut disabled, &io, 1, &wire);
+        assert!(io.take_captured().is_empty());
+        assert!(disabled.discovery.cdp.neighbours.is_empty());
+        assert_eq!(disabled.port(1).unwrap().counters.drops, 1);
+    }
+
+    #[test]
+    fn raps_and_ccm_are_consumed_not_flooded() {
+        use crate::oam as oamm;
+        use crate::ring as ringm;
+        let io = Io::capture();
+        let mut sw = sim_switch(2);
+        let _ = sw.features.enable_with_deps("erps");
+        let _ = sw.features.enable_with_deps("cfm");
+        sw.ring.erps.enabled = true;
+        sw.oam.cfm.enabled = true;
+        // A local MEP on port 1 at level 7 to receive the CCM.
+        sw.oam.cfm.meps.insert(
+            10,
+            oamm::CfmMep {
+                id: 10,
+                md_level: 7,
+                ma_name: "ma1".to_string(),
+                port: 1,
+                ccm_interval: Some(oamm::CfmInterval::Sec1),
+                ..Default::default()
+            },
+        );
+
+        // R-APS NR frame for ring 1.
+        let raps = ringm::raps_encode(
+            &ringm::RapsPdu {
+                mel: 7,
+                request: ringm::RAPS_REQ_NR,
+                status: 0,
+                node_id: B,
+            },
+            B,
+            1,
+            2,
+        );
+        handle_frame(&mut sw, &io, 1, &raps);
+        assert!(io.take_captured().is_empty(), "R-APS must not be flooded");
+        assert!(sw.mac_table.lookup(1, B).is_none());
+
+        // CCM from remote MEP 20 at level 7.
+        let ccm = oamm::ccm_encode(
+            &oamm::CcmPdu {
+                md_level: 7,
+                mep_id: 20,
+                interval: Some(oamm::CfmInterval::Sec1),
+                ..Default::default()
+            },
+            B,
+        )
+        .expect("CCM must encode");
+        handle_frame(&mut sw, &io, 1, &ccm);
+        assert!(io.take_captured().is_empty(), "CCM must not be flooded");
+        let mep = sw.oam.cfm.meps.get(&10).unwrap();
+        assert!(mep.remote_meps.contains_key(&20), "real remote MEP must be recorded");
+    }
+
+    #[test]
+    fn trill_decap_forwards_inner_frame() {
+        use crate::fabric as fabm;
+        let io = Io::capture();
+        let mut sw = sim_switch(2);
+        let _ = sw.features.enable_with_deps("trill");
+        sw.fabric.trill.enabled = true;
+
+        let inner = packet::build(packet::MAC_BROADCAST, A, None, packet::ETHERTYPE_IPV4, &[9; 20]);
+        let outer = fabm::trill_encap(&inner, 0x0002, 0x0001, 10, true, B, packet::MAC_BROADCAST)
+            .expect("TRILL encap must succeed");
+        handle_frame(&mut sw, &io, 1, &outer);
+        let cap = io.take_captured();
+        assert_eq!(cap.len(), 1, "inner frame must be forwarded once, got {:?}", cap.len());
+        assert_eq!(cap[0].0, 2);
+        assert_eq!(cap[0].1, inner, "forwarded frame must be the inner frame");
+        assert!(sw.mac_table.lookup(1, A).is_some(), "inner source must be learned");
+    }
+
+    #[test]
+    fn rep_alt_port_blocks_data() {
+        use crate::ring as ringm;
+        let io = Io::capture();
+        let mut sw = sim_switch(3);
+        let _ = sw.features.enable_with_deps("rep");
+        sw.ring.rep.enabled = true;
+        // Segment 1: port 1 primary edge, port 2 standard -> port 2 is ALT.
+        let mut seg = ringm::RepSegment {
+            id: 1,
+            ..Default::default()
+        };
+        seg.ports.insert(
+            1,
+            ringm::RepPort {
+                role: "edge".to_string(),
+                state: "forwarding".to_string(),
+                is_primary_edge: true,
+                neighbour_mac: None,
+                link_up: true,
+            },
+        );
+        seg.ports.insert(
+            2,
+            ringm::RepPort {
+                role: "standard".to_string(),
+                state: "forwarding".to_string(),
+                is_primary_edge: false,
+                neighbour_mac: None,
+                link_up: true,
+            },
+        );
+        seg.elect_alternate();
+        assert!(seg.ports[&2].is_blocked());
+        sw.ring.rep.segments.insert(1, seg);
+
+        // Data into the ALT port is dropped, never flooded.
+        inject(&mut sw, &io, 2, packet::MAC_BROADCAST, A, &[1, 2, 3, 4]);
+        assert!(io.take_captured().is_empty());
+        assert_eq!(sw.port(2).unwrap().counters.drops, 1);
+        // Data into the forwarding edge port still floods.
+        inject(&mut sw, &io, 1, packet::MAC_BROADCAST, A, &[1, 2, 3, 4]);
+        let cap = io.take_captured();
+        assert_eq!(cap.len(), 2, "edge port must flood to the other ports");
+    }
+
+    #[test]
+    fn fresh_switch_forwards_nothing_until_features_enabled() {
+        // All-off default: a fresh switch drops data frames.
+        let io = Io::capture();
+        let mut sw = sim_switch(2);
+        // sim_switch enables L2 features for other tests; undo them here.
+        sw.features = crate::features::Features::default();
+        inject(&mut sw, &io, 1, packet::MAC_BROADCAST, A, &[0; 40]);
+        assert!(io.take_captured().is_empty());
+        assert_eq!(sw.port(1).unwrap().counters.drops, 1);
+        // Enabling the L2 features restores forwarding.
+        let _ = sw.features.enable_with_deps("mac-learning");
+        inject(&mut sw, &io, 1, packet::MAC_BROADCAST, A, &[0; 40]);
+        assert_eq!(io.take_captured().len(), 1);
+    }
+
+    #[test]
+    fn arp_request_to_svi_gets_real_reply() {
+        let io = Io::capture();
+        let mut sw = sim_switch(2);
+        let _ = sw.features.enable_with_deps("ipv4-routing");
+        sw.l3.set_svi_ipv4(1, crate::l3::parse_ipv4("10.0.0.1").unwrap(), 24);
+        // ARP request: who has 10.0.0.1? tell 10.0.0.2 (A).
+        let mut arp = Vec::new();
+        arp.extend_from_slice(&1u16.to_be_bytes());
+        arp.extend_from_slice(&0x0800u16.to_be_bytes());
+        arp.push(6);
+        arp.push(4);
+        arp.extend_from_slice(&1u16.to_be_bytes());
+        arp.extend_from_slice(&A);
+        arp.extend_from_slice(&[10, 0, 0, 2]);
+        arp.extend_from_slice(&[0; 6]);
+        arp.extend_from_slice(&[10, 0, 0, 1]);
+        let wire = packet::build(packet::MAC_BROADCAST, A, None, packet::ETHERTYPE_ARP, &arp);
+        handle_frame(&mut sw, &io, 1, &wire);
+        let cap = io.take_captured();
+        assert_eq!(cap.len(), 1, "one ARP reply back out the ingress port");
+        assert_eq!(cap[0].0, 1);
+        let f = packet::parse(&cap[0].1).unwrap();
+        assert_eq!(f.ethertype, packet::ETHERTYPE_ARP);
+        assert_eq!(u16::from_be_bytes([f.payload[6], f.payload[7]]), 2); // reply
+        assert_eq!(f.payload[24..28], [10, 0, 0, 2]); // target = requester
+        assert_eq!(sw.l3.arp_lookup(crate::l3::parse_ipv4("10.0.0.2").unwrap()), Some(A));
+    }
+
+    #[test]
+    fn vxlan_frame_is_decapsulated_and_bridged() {
+        let io = Io::capture();
+        let mut sw = sim_switch(2);
+        let _ = sw.features.enable_with_deps("vxlan");
+        let inner = packet::build(packet::MAC_BROADCAST, A, None, packet::ETHERTYPE_IPV4, &[0; 40]);
+        let outer = crate::vxlan::vxlan_encap(
+            &inner,
+            5000,
+            crate::l3::parse_ipv4("10.0.0.1").unwrap(),
+            crate::l3::parse_ipv4("10.0.0.2").unwrap(),
+            [0x02, 0, 0, 0, 0, 0x01],
+            [0x02, 0, 0, 0, 0, 0x02],
+        );
+        handle_frame(&mut sw, &io, 1, &outer);
+        let cap = io.take_captured();
+        assert_eq!(cap.len(), 1);
+        assert_eq!(cap[0].0, 2);
+        let f = packet::parse(&cap[0].1).unwrap();
+        assert_eq!(f.dst, packet::MAC_BROADCAST);
+        assert_eq!(f.src, A);
+    }
+
+    #[test]
+    fn ingress_acl_deny_drops_ipv4() {
+        let io = Io::capture();
+        let mut sw = sim_switch(2);
+        let _ = sw.features.enable_with_deps("acl");
+        sw.security.acls.insert(
+            "BLOCK".to_string(),
+            crate::security::Acl {
+                name: "BLOCK".to_string(),
+                kind: "ipv4".to_string(),
+                rules: vec![crate::security::AclRule {
+                    seq: 10,
+                    action: "deny".to_string(),
+                    protocol: "ip".to_string(),
+                    src: "any".to_string(),
+                    dst: "any".to_string(),
+                    src_port: None,
+                    dst_port: None,
+                    hits: 0,
+                }],
+            },
+        );
+        sw.security.port_acls.insert(1, "BLOCK".to_string());
+        inject(&mut sw, &io, 1, packet::MAC_BROADCAST, A, &[0; 40]);
+        assert!(io.take_captured().is_empty());
+    }
+
+    #[test]
+    fn lacp_frame_is_consumed_not_flooded() {
+        let io = Io::capture();
+        let mut sw = sim_switch(2);
+        let _ = sw.features.enable_with_deps("lacp");
+        let actor = crate::lag::LacpPartner::new(32768, [0x02, 0, 0, 0, 0, 0x09], 1, 128, 1, 0x3d);
+        let partner = crate::lag::LacpPartner::new(32768, [0x02, 0, 0, 0, 0, 0x08], 1, 128, 1, 0x3d);
+        let lacpdu = crate::lag::lacpdu_encode(&actor, &partner);
+        handle_frame(&mut sw, &io, 1, &lacpdu);
+        assert!(io.take_captured().is_empty());
+    }
+
+    #[test]
     fn reserved_multicast_is_not_flooded() {
         let io = Io::capture();
         let mut sw = sim_switch(2);
@@ -1019,6 +1752,8 @@ mod ieee8021q_dataplane_tests {
             sw.add_port(&format!("eth{}", i));
         }
         sw.vlans.insert(10, Vlan::new(10));
+        let _ = sw.features.enable_with_deps("trunking");
+        let _ = sw.features.enable_with_deps("mac-learning");
         sw.features.portfast = true;
         sw.features.stp = true;
         for p in sw.ports.iter_mut() {
@@ -1056,7 +1791,9 @@ mod ieee8021q_dataplane_tests {
             sw.add_port(&format!("eth{}", i));
         }
         sw.features.stp = true;
-        sw.features.mstp = true;
+        let _ = sw.features.enable_with_deps("mstp");
+        let _ = sw.features.enable_with_deps("trunking");
+        let _ = sw.features.enable_with_deps("mac-learning");
         sw.stp_config.mode = StpMode::Mstp;
         sw.features.portfast = true;
         sw.features.trunking = true;

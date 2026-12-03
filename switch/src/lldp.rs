@@ -23,6 +23,12 @@ pub const MAC_LLDP: [u8; 6] = [0x01, 0x80, 0xc2, 0x00, 0x00, 0x0e];
 
 pub const TX_INTERVAL_SECS: u16 = 30;
 pub const TX_HOLD: u16 = 4;
+/// NOTE (UNVERIFIED-DEFAULT): the LLDP transmit interval (30 s) and
+/// hold multiplier (4, hence TTL 120 s) were NOT verified to
+/// 802.1AB section level (report §9 item 4). They are the values
+/// this switch ships with and are fully configurable via
+/// `LldpState.tx_interval` / `hold`; re-check them against
+/// IEEE 802.1AB before treating them as the standard's defaults.
 /// Initial burst of advertisements, one per second.
 pub const FAST_START_COUNT: u8 = 4;
 

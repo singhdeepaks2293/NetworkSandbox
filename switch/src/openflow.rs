@@ -324,16 +324,16 @@ pub struct OfMatch {
 
 impl OfMatch {
     fn matches(&self, v: &PacketView) -> bool {
-        if self.in_port.map_or(false, |p| p != v.in_port) {
+        if self.in_port.is_some_and(|p| p != v.in_port) {
             return false;
         }
-        if self.eth_dst.map_or(false, |m| m != v.eth_dst) {
+        if self.eth_dst.is_some_and(|m| m != v.eth_dst) {
             return false;
         }
-        if self.eth_src.map_or(false, |m| m != v.eth_src) {
+        if self.eth_src.is_some_and(|m| m != v.eth_src) {
             return false;
         }
-        if self.eth_type.map_or(false, |t| t != v.eth_type) {
+        if self.eth_type.is_some_and(|t| t != v.eth_type) {
             return false;
         }
         if let Some(vv) = self.vlan_vid {
@@ -344,16 +344,16 @@ impl OfMatch {
                 return false;
             }
         }
-        if self.vlan_pcp.map_or(false, |p| p != v.vlan_pcp) {
+        if self.vlan_pcp.is_some_and(|p| p != v.vlan_pcp) {
             return false;
         }
-        if self.ip_proto.map_or(false, |p| Some(p) != v.ip_proto) {
+        if self.ip_proto.is_some_and(|p| Some(p) != v.ip_proto) {
             return false;
         }
-        if self.ipv4_src.map_or(false, |a| Some(a) != v.ipv4_src) {
+        if self.ipv4_src.is_some_and(|a| Some(a) != v.ipv4_src) {
             return false;
         }
-        if self.ipv4_dst.map_or(false, |a| Some(a) != v.ipv4_dst) {
+        if self.ipv4_dst.is_some_and(|a| Some(a) != v.ipv4_dst) {
             return false;
         }
         true
@@ -362,15 +362,15 @@ impl OfMatch {
     /// True when every field specified in `self` is also present with the
     /// same value in `other` (used for non-strict deletes/modifies).
     fn covers(&self, other: &OfMatch) -> bool {
-        self.in_port.map_or(true, |x| other.in_port == Some(x))
-            && self.eth_dst.map_or(true, |x| other.eth_dst == Some(x))
-            && self.eth_src.map_or(true, |x| other.eth_src == Some(x))
-            && self.eth_type.map_or(true, |x| other.eth_type == Some(x))
-            && self.vlan_vid.map_or(true, |x| other.vlan_vid == Some(x))
-            && self.vlan_pcp.map_or(true, |x| other.vlan_pcp == Some(x))
-            && self.ip_proto.map_or(true, |x| other.ip_proto == Some(x))
-            && self.ipv4_src.map_or(true, |x| other.ipv4_src == Some(x))
-            && self.ipv4_dst.map_or(true, |x| other.ipv4_dst == Some(x))
+        self.in_port.is_none_or(|x| other.in_port == Some(x))
+            && self.eth_dst.is_none_or(|x| other.eth_dst == Some(x))
+            && self.eth_src.is_none_or(|x| other.eth_src == Some(x))
+            && self.eth_type.is_none_or(|x| other.eth_type == Some(x))
+            && self.vlan_vid.is_none_or(|x| other.vlan_vid == Some(x))
+            && self.vlan_pcp.is_none_or(|x| other.vlan_pcp == Some(x))
+            && self.ip_proto.is_none_or(|x| other.ip_proto == Some(x))
+            && self.ipv4_src.is_none_or(|x| other.ipv4_src == Some(x))
+            && self.ipv4_dst.is_none_or(|x| other.ipv4_dst == Some(x))
     }
 }
 
@@ -463,7 +463,7 @@ impl FlowTable {
         let before = self.entries.len();
         self.entries.retain(|e| {
             let m = if strict {
-                e.mat == *mat && priority.map_or(true, |p| p == e.priority)
+                e.mat == *mat && priority.is_none_or(|p| p == e.priority)
             } else {
                 mat.covers(&e.mat)
             };
@@ -483,7 +483,7 @@ impl FlowTable {
         let mut n = 0;
         for e in self.entries.iter_mut() {
             let m = if strict {
-                e.mat == *mat && priority.map_or(true, |p| p == e.priority)
+                e.mat == *mat && priority.is_none_or(|p| p == e.priority)
             } else {
                 mat.covers(&e.mat)
             };
@@ -670,6 +670,9 @@ pub enum Verdict {
 
 /// Consult the OpenFlow flow table for a frame that passed ingress
 /// classification and STP gating.
+// Phase-1 signature: the ingress context is the switch, I/O, port,
+// VLAN and frame; a context struct would churn the dataplane call site.
+#[allow(clippy::too_many_arguments)]
 pub fn process_ingress(
     sw: &mut Switch,
     io: &Io,
@@ -1072,7 +1075,7 @@ fn parse_flow_mod(body: &[u8]) -> Result<FlowMod, (u16, u16)> {
             OFPIT_GOTO_TABLE => {
                 // Only one table (0) exists; a goto to table 0 is a no-op,
                 // anything else is unsupported.
-                if payload.len() < 1 || payload[0] != 0 {
+                if payload.is_empty() || payload[0] != 0 {
                     return Err((OFPET_BAD_INSTRUCTION, OFPBIC_UNSUP_INST));
                 }
             }

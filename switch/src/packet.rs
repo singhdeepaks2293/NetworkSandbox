@@ -157,7 +157,7 @@ pub fn timer_to_secs(timer: u16) -> u16 {
 
 /// Convert a BPDU timer value to a `Duration` (rounded up).
 pub fn timer_to_duration(timer: u16) -> std::time::Duration {
-    let ms = (timer as u64 * 1000 + TIMER_SCALE as u64 - 1) / TIMER_SCALE as u64;
+    let ms = (timer as u64 * 1000).div_ceil(TIMER_SCALE as u64);
     std::time::Duration::from_millis(ms)
 }
 
@@ -229,7 +229,7 @@ impl BridgeId {
         Some(BridgeId(u64::from_be_bytes(a)))
     }
 
-    pub fn to_bytes(&self) -> [u8; 8] {
+    pub fn to_bytes(self) -> [u8; 8] {
         self.0.to_be_bytes()
     }
 }
@@ -365,7 +365,7 @@ pub fn pad(mut frame: Vec<u8>) -> Vec<u8> {
 }
 
 /// The 51-octet MST Configuration Identifier (IEEE 802.1Q-2005, 13.7).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct MstConfigId {
     /// Format selector, always 0 for this standard.
     pub format: u8,
@@ -374,17 +374,6 @@ pub struct MstConfigId {
     pub revision: u16,
     /// HMAC-MD5 over the VID to MSTID table.
     pub digest: [u8; 16],
-}
-
-impl Default for MstConfigId {
-    fn default() -> Self {
-        MstConfigId {
-            format: 0,
-            name: [0; 32],
-            revision: 0,
-            digest: [0; 16],
-        }
-    }
 }
 
 impl MstConfigId {
@@ -402,7 +391,7 @@ impl MstConfigId {
         String::from_utf8_lossy(&self.name[..end]).to_string()
     }
 
-    pub fn to_bytes(&self) -> [u8; 51] {
+    pub fn to_bytes(self) -> [u8; 51] {
         let mut out = [0u8; 51];
         out[0] = self.format;
         out[1..33].copy_from_slice(&self.name);
@@ -463,7 +452,7 @@ impl MstiMessage {
         self.regional_root_id = BridgeId::new(priority, mac);
     }
 
-    pub fn to_bytes(&self) -> [u8; 16] {
+    pub fn to_bytes(self) -> [u8; 16] {
         let mut out = [0u8; 16];
         out[0] = self.flags;
         out[1..9].copy_from_slice(&self.regional_root_id.to_bytes());
@@ -522,6 +511,9 @@ pub struct Bpdu {
 }
 
 impl Bpdu {
+    // Phase-1 signature: a BPDU config carries the full bridge/root
+    // state as separate fields; grouping them would churn every caller.
+    #[allow(clippy::too_many_arguments)]
     pub fn config(
         root_id: BridgeId,
         root_path_cost: u32,
@@ -681,7 +673,7 @@ impl Bpdu {
         if version >= BPDU_VERSION_MSTP && out.version_1_length == 0 && b.len() >= MST_BPDU_BASE_LEN
         {
             let v3_len = u16::from_be_bytes([b[36], b[37]]) as usize;
-            if v3_len >= 64 && (v3_len - 64) % MSTI_MESSAGE_LEN == 0 {
+            if v3_len >= 64 && (v3_len - 64).is_multiple_of(MSTI_MESSAGE_LEN) {
                 let count = (v3_len - 64) / MSTI_MESSAGE_LEN;
                 if count <= MST_MAX_INSTANCES as usize && b.len() >= 38 + v3_len {
                     let config_id = MstConfigId::from_bytes(&b[38..89])?;
