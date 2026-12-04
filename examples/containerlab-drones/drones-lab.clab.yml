@@ -1,0 +1,127 @@
+name: drones-lab
+
+# Drones lab under containerlab: both virtual routers + both virtual
+# firewalls + two hosts, in one deploy. DRAFT — prepared 2026-12-04, NOT run.
+# No Docker and no containerlab binary exist in the sandbox where this was
+# written, and raw sockets are denied there (EPERM), so deploy + test are
+# owed on the Fedora host. See README.md in this folder.
+#
+#   pc-lan 192.168.1.10 -- fgt (DRN-FGT) -- 10.0.0.0/30 -- pan (DRN-PAN) -- pc-wan 192.168.2.10
+#
+# The firewall chain is a REAL dataplane path: both firewall daemons forward
+# with AF_PACKET on eth1/eth2, so ICMP/TCP/DNAT through the chain is a real
+# test (same shape as firewall-chain.clab.yml in NetworkSandbox/firewall).
+#
+# The routers are MANAGEMENT-ONLY nodes in this file: they get no data links.
+# Their interfaces are config-model only and OSPF/BGP peering between them is
+# emulated through the shared registry directory (./lab-state, same as the
+# drones-lab-state volume in docker-compose.yml) — no routing-protocol frames
+# cross a wire between the containers. What containerlab buys for the routers
+# is one deploy + SSH/SNMP reachability for Netmiko/Molecule checks, not a
+# live-wire peering test. Do not add router-to-router links expecting traffic.
+#
+# Build the images first (from the repo checkouts on the host), or run
+# ./start-lab.sh, which builds all four images and deploys:
+#   (drones)      docker build -f Dockerfile.eos -t drones-eos-router:latest .
+#                 docker build -f Dockerfile.iosxe -t drones-iosxe-router:latest .
+#   (dronefirewall) docker build -f Dockerfile.fortigate -t dronefirewall-fgt:latest .
+#                 docker build -f Dockerfile.paloalto -t dronefirewall-pan:latest .
+# Deploy:
+#   containerlab deploy -t drones-lab.clab.yml
+# Test:
+#   ./test-drones-lab.sh
+# Destroy:
+#   containerlab destroy -t drones-lab.clab.yml --cleanup
+#
+# Lab credentials (LAB USE ONLY): admin / droneslab on all four devices.
+# The firewalls seed admin/droneslab when no auth store exists yet
+# (dronefirewall-core src/lib.rs), so no bootstrap-password file is written —
+# the test script logs in with that password instead of docker-cp'ing a file
+# (the old firewall scripts' bootstrap-file pattern does NOT work here).
+# Ports mirror the live daemons and docker-compose.yml: EOS SSH 2222,
+# IOS-XE SSH 2223, FGT SSH 2225 / GUI 8081, PAN SSH 2226 / GUI 8082.
+
+topology:
+  nodes:
+    fgt:
+      kind: linux
+      image: dronefirewall-fgt:latest
+      cmd: daemon --config /etc/firewall/firewall.conf --ssh-host 0.0.0.0
+      binds:
+        - configs/clab-fw1.conf:/etc/firewall/firewall.conf:ro
+      sysctls:
+        net.ipv4.ip_forward: 0
+        net.ipv6.conf.all.forwarding: 0
+      ports:
+        - 2225:2225
+        - 8081:8081
+
+    pan:
+      kind: linux
+      image: dronefirewall-pan:latest
+      cmd: daemon --config /etc/firewall/firewall.conf --ssh-host 0.0.0.0
+      binds:
+        - configs/clab-fw2.conf:/etc/firewall/firewall.conf:ro
+      sysctls:
+        net.ipv4.ip_forward: 0
+        net.ipv6.conf.all.forwarding: 0
+      ports:
+        - 2226:2226
+        - 8082:8082
+
+    eos:
+      kind: linux
+      image: drones-eos-router:latest
+      env:
+        DRONES_SSH_PORT: "2222"
+        DRONES_SNMP_PORT: "161"
+        DRONES_DATA_DIR: /data/eos-router-1
+        DRONES_REGISTRY_DIR: /lab-state
+        DRONES_FIRST_BOOT_CONFIG: /first-boot/eos-router-1.cfg
+        DRONES_TIMER_SCALE: "1.0"
+      binds:
+        - configs/eos-router-1.cfg:/first-boot/eos-router-1.cfg:ro
+        - lab-state:/lab-state
+      ports:
+        - 2222:2222
+        - 1161:161/udp
+
+    iosxe:
+      kind: linux
+      image: drones-iosxe-router:latest
+      env:
+        DRONES_SSH_PORT: "2223"
+        DRONES_SNMP_PORT: "161"
+        DRONES_DATA_DIR: /data/iosxe-router-1
+        DRONES_REGISTRY_DIR: /lab-state
+        DRONES_FIRST_BOOT_CONFIG: /first-boot/iosxe-router-1.cfg
+        DRONES_TIMER_SCALE: "1.0"
+      binds:
+        - configs/iosxe-router-1.cfg:/first-boot/iosxe-router-1.cfg:ro
+        - lab-state:/lab-state
+      ports:
+        - 2223:2223
+        - 1162:161/udp
+
+    pc-lan:
+      kind: linux
+      image: alpine:3.19
+      exec:
+        - ip addr add 192.168.1.10/24 dev eth1
+        - ip route replace default via 192.168.1.1
+        - ip link set eth1 up
+      cmd: sleep infinity
+
+    pc-wan:
+      kind: linux
+      image: alpine:3.19
+      exec:
+        - ip addr add 192.168.2.10/24 dev eth1
+        - ip route replace default via 192.168.2.1
+        - ip link set eth1 up
+      cmd: sleep infinity
+
+  links:
+    - endpoints: ["pc-lan:eth1", "fgt:eth1"]
+    - endpoints: ["fgt:eth2", "pan:eth1"]
+    - endpoints: ["pan:eth2", "pc-wan:eth1"]
