@@ -1,0 +1,144 @@
+name: evpn-vxlan
+
+# EVPN-VXLAN lab mirroring the PacketSwitch article
+# (packetswitch.co.uk/evpn-vxlan-introduction), built on the
+# NetworkSandbox router images (router/Dockerfile.eos / Dockerfile.iosxe).
+# NOT run in the sandbox where this was written (no Docker / containerlab
+# there, raw sockets denied) -- deploy + test are owed on the Fedora
+# host. See README.md in this folder.
+#
+#   host1 10.10.1.11 --vlan10--\                       /--vlan10/110-- host2 10.10.1.12
+#   host3 10.10.1.13 --vlan10-- switch1 == switch2 == switch3
+#   host4 10.10.2.14 --vlan20--/   AS65011   AS65001   AS65012  \--vlan120-- host5 10.10.2.15
+#   loopbacks (VTEPs):       10.0.0.2      10.0.0.1      10.0.0.3
+#   underlay /31s:        172.16.1.0/31        172.16.1.2/31
+#                         switch1 .0 -- .1 switch2 .2 -- .3 switch3
+#
+# switch1/switch2 run the EOS router image, switch3 the IOS-XE image
+# (the article's three switches are not one vendor either -- see README
+# "deviations"). eth0 on every node is containerlab management; data
+# links start at eth1. Router interface names map positionally onto
+# ethN (EOS Ethernet1=eth1...; IOS-XE GigabitEthernet0/0=eth1,
+# 0/1=eth2, 0/2=eth3) -- the --ports list in each cmd pins that order
+# explicitly instead of relying on interface discovery order.
+#
+# Boot configs: start-lab.sh copies configs/switchN-boot.cfg to
+# lab-state/switchN/startup-config and the bind below mounts THAT copy
+# writable at the path the image CMD expects
+# (/data/eos-router-1/startup-config, /data/iosxe-router-1/startup-config).
+# Writable because the daemon autosaves the running-config there every
+# few seconds when dirty -- binding the repo file directly would let a
+# lab run rewrite the checked-in boot config with stage-3 state.
+# Consequence: a bare `containerlab deploy` without start-lab.sh first
+# copying the configs will bind-mount empty/missing paths. Use
+# ./start-lab.sh, or copy the three boot configs by hand first.
+#
+# Management TCP consoles (telnet-style, @@PROMPT@@ marker):
+#   switch1 host 2231 -> container 2200 (EOS --tcp 2200)
+#   switch2 host 2232 -> container 2200
+#   switch3 host 2233 -> container 2201 (IOS-XE --tcp 2201)
+# No login on the TCP console; enable / configure terminal as usual.
+#
+# NET_ADMIN + NET_RAW on the routers: AF_PACKET dataplane plus the
+# kernel-mirroring setup the test script does with docker exec
+# (underlay/loopback addresses + routes in the container netns, so the
+# kernel-socket BGP sessions and VXLAN UDP have a path -- see README).
+# Hosts get NET_ADMIN for their address setup. ip_forward stays 0 in
+# the router netns: the router daemon forwards, the kernel must not.
+
+topology:
+  nodes:
+    switch1:
+      kind: linux
+      image: networksandbox-router-eos:latest
+      cmd: daemon --tcp 2200 --config /data/eos-router-1/startup-config --hostname switch1 --ports eth1,eth2,eth3,eth4
+      binds:
+        - lab-state/switch1/startup-config:/data/eos-router-1/startup-config
+      cap-add:
+        - NET_ADMIN
+        - NET_RAW
+      sysctls:
+        net.ipv4.ip_forward: 0
+        net.ipv4.conf.all.arp_ignore: 1
+        net.ipv4.conf.all.rp_filter: 0
+        net.ipv6.conf.all.forwarding: 0
+      ports:
+        - 2231:2200
+
+    switch2:
+      kind: linux
+      image: networksandbox-router-eos:latest
+      cmd: daemon --tcp 2200 --config /data/eos-router-1/startup-config --hostname switch2 --ports eth1,eth2
+      binds:
+        - lab-state/switch2/startup-config:/data/eos-router-1/startup-config
+      cap-add:
+        - NET_ADMIN
+        - NET_RAW
+      sysctls:
+        net.ipv4.ip_forward: 0
+        net.ipv4.conf.all.arp_ignore: 1
+        net.ipv4.conf.all.rp_filter: 0
+        net.ipv6.conf.all.forwarding: 0
+      ports:
+        - 2232:2200
+
+    switch3:
+      kind: linux
+      image: networksandbox-router-iosxe:latest
+      cmd: daemon --tcp 2201 --config /data/iosxe-router-1/startup-config --hostname switch3 --ports eth1,eth2,eth3
+      binds:
+        - lab-state/switch3/startup-config:/data/iosxe-router-1/startup-config
+      cap-add:
+        - NET_ADMIN
+        - NET_RAW
+      sysctls:
+        net.ipv4.ip_forward: 0
+        net.ipv4.conf.all.arp_ignore: 1
+        net.ipv4.conf.all.rp_filter: 0
+        net.ipv6.conf.all.forwarding: 0
+      ports:
+        - 2233:2201
+
+    host1:
+      kind: linux
+      image: alpine:3.19
+      cmd: sleep infinity
+      cap-add:
+        - NET_ADMIN
+
+    host2:
+      kind: linux
+      image: alpine:3.19
+      cmd: sleep infinity
+      cap-add:
+        - NET_ADMIN
+
+    host3:
+      kind: linux
+      image: alpine:3.19
+      cmd: sleep infinity
+      cap-add:
+        - NET_ADMIN
+
+    host4:
+      kind: linux
+      image: alpine:3.19
+      cmd: sleep infinity
+      cap-add:
+        - NET_ADMIN
+
+    host5:
+      kind: linux
+      image: alpine:3.19
+      cmd: sleep infinity
+      cap-add:
+        - NET_ADMIN
+
+  links:
+    - endpoints: ["switch1:eth1", "switch2:eth1"]
+    - endpoints: ["switch2:eth2", "switch3:eth1"]
+    - endpoints: ["switch1:eth2", "host1:eth1"]
+    - endpoints: ["switch1:eth3", "host3:eth1"]
+    - endpoints: ["switch3:eth2", "host2:eth1"]
+    - endpoints: ["switch1:eth4", "host4:eth1"]
+    - endpoints: ["switch3:eth3", "host5:eth1"]

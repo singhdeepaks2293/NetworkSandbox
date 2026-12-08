@@ -1,0 +1,4 @@
+# Lab state: writable startup-config copies the daemon autosaves into,
+# and containerlab's own per-lab directory. Not source.
+lab-state/
+clab-evpn-vxlan/
