@@ -20,6 +20,7 @@ pub mod aes;
 pub mod archive;
 pub mod arp;
 pub mod banners;
+pub mod bridge;
 pub mod bfd;
 pub mod bgp;
 pub mod bignum;
@@ -40,6 +41,7 @@ pub mod ec;
 pub mod eem;
 pub mod eigrp;
 pub mod esp;
+pub mod evpn;
 pub mod features;
 pub mod flavour;
 pub mod forward;
@@ -721,13 +723,18 @@ fn banner(rt: &Router) -> String {
 
 fn serve<S: Read + Write>(stream: S, rt: Arc<Mutex<Router>>, io: Arc<Io>) {
     let mut reader = BufReader::new(stream);
+    // One CLI session per connection: mode, privilege, history and the
+    // `ended` flag must never leak between console users (previously a
+    // single shared session meant `exit` at user EXEC killed the
+    // console for everyone until daemon restart).
+    let mut sess = cli::Session::new();
 
     let (banner_text, prompt) = {
         let guard = match rt.lock() {
             Ok(g) => g,
             Err(_) => return,
         };
-        (banner(&guard), cli::prompt(&guard))
+        (banner(&guard), cli::prompt_with(&guard, &sess))
     };
     let mut out = String::new();
     out.push_str(&banner_text);
@@ -765,10 +772,10 @@ fn serve<S: Read + Write>(stream: S, rt: Arc<Mutex<Router>>, io: Arc<Io>) {
             let lines = if line.trim().is_empty() {
                 Vec::new()
             } else {
-                cli::execute(&mut guard, &io, &line)
+                cli::execute_with_session(&mut guard, &io, &mut sess, &line)
             };
-            let prompt = cli::prompt(&guard);
-            let ended = guard.session.ended;
+            let prompt = cli::prompt_with(&guard, &sess);
+            let ended = sess.ended;
             (lines, prompt, ended)
         };
 

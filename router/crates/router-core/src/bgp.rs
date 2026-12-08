@@ -25,9 +25,12 @@
 //!   open a TCP connection, the speaker with the higher BGP Identifier
 //!   closes the connection it initiated; the other is kept.
 //!
+//! Multiprotocol extensions (RFC 4760) are REAL for the EVPN family
+//! (AFI 25/SAFI 70): MP capability in OPEN, MP_REACH/MP_UNREACH,
+//! extended communities and the PMSI tunnel attribute on the wire.
+//!
 //! NOT IMPLEMENTED (labelled, never faked):
-//! - IPv6 / multiprotocol BGP (AFI/SAFI 2/1): the capability is parsed
-//!   and ignored; only IPv4 unicast NLRI is carried.
+//! - IPv6 unicast MP-BGP (AFI/SAFI 2/1) NLRI carriage.
 //! - Route reflectors, confederations, communities, AS_SET /
 //!   AS_CONFED segments in AS_PATH (AS_SET segments are rejected with
 //!   NOTIFICATION 3/11 rather than approximated).
@@ -54,6 +57,7 @@ use std::time::{Duration, Instant};
 use crate::dataplane::Io;
 use crate::flavour::{BgpAdKind, Flavour};
 use crate::model::{Route, Router};
+use crate::mpbgp::{AddressFamily, EvpnNlri, ExtendedCommunity, MpPath, PmsiTunnel};
 use crate::packet::format_ip;
 
 /// BGP keepalive interval, seconds (Cisco default 60 s).
@@ -210,6 +214,18 @@ pub struct BgpNeighbour {
     ///
     /// CLI-contract addition (cli.rs).
     pub established_since: Option<Instant>,
+    /// `neighbor <ip> ebgp-multihop <ttl>`: TTL for the TCP connect
+    /// (default eBGP TTL 1, iBGP 255 — Cisco).
+    pub ebgp_multihop: Option<u8>,
+    /// `neighbor <ip> next-hop-self`.
+    pub next_hop_self: bool,
+    /// Capabilities received in the peer OPEN (code, value).
+    pub peer_caps: Vec<(u8, Vec<u8>)>,
+    /// Address families we advertised in our OPEN (MP capability).
+    pub advertised_families: Vec<AddressFamily>,
+    /// Address families negotiated (ours ∩ peer MP capability;
+    /// IPv4 unicast is implicit when the peer sends no MP cap).
+    pub negotiated_families: Vec<AddressFamily>,
 }
 
 impl BgpNeighbour {
@@ -245,6 +261,11 @@ impl BgpNeighbour {
             msg_rcvd: 0,
             msg_sent: 0,
             established_since: None,
+            ebgp_multihop: None,
+            next_hop_self: false,
+            peer_caps: Vec::new(),
+            advertised_families: Vec::new(),
+            negotiated_families: Vec::new(),
         }
     }
 
@@ -381,6 +402,11 @@ pub struct BgpState {
     ///
     /// CLI-contract addition (cli.rs).
     pub distances: Option<(u8, u8, u8)>,
+    /// EVPN Adj-RIB-Out per peer: NLRI bytes -> advertised route.
+    pub evpn_advertised: HashMap<u32, HashMap<Vec<u8>, crate::evpn::EvpnRoute>>,
+    /// Last EVPN advertisement instant per (peer, NLRI) for the
+    /// per-prefix MRAI on changed routes (RFC 4271 §9.2.1.1).
+    pub evpn_last_sent: HashMap<(u32, Vec<u8>), Instant>,
 }
 
 impl Default for BgpState {
@@ -403,6 +429,8 @@ impl Default for BgpState {
             connect_retry_secs: BGP_CONNECT_RETRY_SECS,
             connect_timeout_ms: BGP_CONNECT_TIMEOUT_MS,
             distances: None,
+            evpn_advertised: HashMap::new(),
+            evpn_last_sent: HashMap::new(),
         }
     }
 }
@@ -442,6 +470,40 @@ fn next_hop_for_peer(rt: &Router, peer_ip: u32) -> Option<u32> {
         }
     }
     bgp_router_id(rt)
+}
+
+
+/// Address families we want on the session to `peer_ip`: IPv4
+/// unicast when activated, plus every MP family activated for the
+/// peer in `mpbgp` (EVPN 25/70 in the lab).
+pub fn desired_families(rt: &Router, peer_ip: u32) -> Vec<AddressFamily> {
+    let mut out = Vec::new();
+    if rt.bgp.neighbours.get(&peer_ip).map(|n| n.activated).unwrap_or(false) {
+        out.push(AddressFamily::new(1, 1));
+    }
+    if let Some(peer) = rt.mpbgp.peers.get(&peer_ip) {
+        for f in &peer.families {
+            if !out.contains(f) {
+                out.push(*f);
+            }
+        }
+    }
+    out
+}
+
+/// MP families from a peer OPEN capability list (code 1, RFC 4760 §3:
+/// AFI(2) + reserved(1) + SAFI(1)).
+fn peer_mp_families(caps: &[(u8, Vec<u8>)]) -> Vec<AddressFamily> {
+    let mut out = Vec::new();
+    for (code, value) in caps {
+        if *code == 1 && value.len() >= 4 {
+            let af = AddressFamily::new(u16::from_be_bytes([value[0], value[1]]), value[3]);
+            if !out.contains(&af) {
+                out.push(af);
+            }
+        }
+    }
+    out
 }
 
 /// IGP metric to `next_hop` from the RIB (0 when directly connected
@@ -508,6 +570,16 @@ pub enum PathAttr {
     LocalPref(u32),
     /// MULTI_EXIT_DISC (type 4).
     Med(u32),
+    /// COMMUNITY (type 8, RFC 1997).
+    Communities(Vec<u32>),
+    /// MP_REACH_NLRI (type 14, RFC 4760 §3).
+    MpReach { afi: u16, safi: u8, next_hop: Vec<u8>, nlri: Vec<u8> },
+    /// MP_UNREACH_NLRI (type 15, RFC 4760 §4).
+    MpUnreach { afi: u16, safi: u8, nlri: Vec<u8> },
+    /// EXTENDED_COMMUNITIES (type 16, RFC 4360).
+    ExtCommunities(Vec<ExtendedCommunity>),
+    /// PMSI_TUNNEL (type 22, RFC 6514 §5).
+    Pmsi(PmsiTunnel),
     /// Anything else, kept verbatim (type, value bytes).
     Unknown(u8, Vec<u8>),
 }
@@ -521,6 +593,11 @@ impl PathAttr {
             PathAttr::NextHop(_) => 3,
             PathAttr::Med(_) => 4,
             PathAttr::LocalPref(_) => 5,
+            PathAttr::Communities(_) => 8,
+            PathAttr::MpReach { .. } => 14,
+            PathAttr::MpUnreach { .. } => 15,
+            PathAttr::ExtCommunities(_) => 16,
+            PathAttr::Pmsi(_) => 22,
             PathAttr::Unknown(t, _) => *t,
         }
     }
@@ -564,7 +641,21 @@ fn encode_header(msg_type: u8, body_len: usize) -> Vec<u8> {
 /// included and `My Autonomous System` carries AS_TRANS when the
 /// local AS does not fit in 16 bits (RFC 6793).
 pub fn encode_open(local_as: u32, hold: u16, router_id: u32) -> Vec<u8> {
+    encode_open_with_families(local_as, hold, router_id, &[])
+}
+
+/// Encode an OPEN with the multiprotocol-extensions capability
+/// (code 1, RFC 4760 §3) for each family, plus 4-byte AS (65).
+pub fn encode_open_with_families(local_as: u32, hold: u16, router_id: u32, families: &[AddressFamily]) -> Vec<u8> {
     let mut opt_params: Vec<u8> = Vec::new();
+    for af in families {
+        // Optional parameter type 2 (capabilities), one MP cap each:
+        // AFI(2) + reserved(1) + SAFI(1).
+        opt_params.extend_from_slice(&[2, 6, 1, 4]);
+        opt_params.extend_from_slice(&af.afi.to_be_bytes());
+        opt_params.push(0);
+        opt_params.push(af.safi);
+    }
     if local_as > 0xffff {
         // Capability 65 (4-byte AS), length 4.
         opt_params.extend_from_slice(&[2, 6, 65, 4]);
@@ -684,6 +775,36 @@ pub fn encode_update(
             }
             PathAttr::LocalPref(lp) => {
                 attr_bytes.extend_from_slice(&encode_attr(5, 0x40, &lp.to_be_bytes()));
+            }
+            PathAttr::Communities(list) => {
+                let mut v = Vec::new();
+                for c in list { v.extend_from_slice(&c.to_be_bytes()); }
+                attr_bytes.extend_from_slice(&encode_attr(8, 0xC0, &v));
+            }
+            PathAttr::MpReach { afi, safi, next_hop, nlri } => {
+                let mut v = Vec::new();
+                v.extend_from_slice(&afi.to_be_bytes());
+                v.push(*safi);
+                v.push(next_hop.len() as u8);
+                v.extend_from_slice(next_hop);
+                v.push(0); // reserved (SNPA count, RFC 4760)
+                v.extend_from_slice(nlri);
+                attr_bytes.extend_from_slice(&encode_attr(14, 0x80, &v));
+            }
+            PathAttr::MpUnreach { afi, safi, nlri } => {
+                let mut v = Vec::new();
+                v.extend_from_slice(&afi.to_be_bytes());
+                v.push(*safi);
+                v.extend_from_slice(nlri);
+                attr_bytes.extend_from_slice(&encode_attr(15, 0x80, &v));
+            }
+            PathAttr::ExtCommunities(list) => {
+                let mut v = Vec::new();
+                for c in list { v.extend_from_slice(&c.0); }
+                attr_bytes.extend_from_slice(&encode_attr(16, 0xC0, &v));
+            }
+            PathAttr::Pmsi(p) => {
+                attr_bytes.extend_from_slice(&encode_attr(22, 0xC0, &p.encode()));
             }
             PathAttr::Unknown(t, v) => {
                 attr_bytes.extend_from_slice(&encode_attr(*t, 0xC0, v));
@@ -820,6 +941,47 @@ fn parse_attrs(b: &[u8]) -> Result<Vec<PathAttr>, (u8, u8)> {
                     v[0], v[1], v[2], v[3],
                 ])));
             }
+            8 => {
+                if alen % 4 != 0 { return Err((BGP_ERR_UPDATE, 5)); }
+                let mut list = Vec::new();
+                for i in (0..alen).step_by(4) {
+                    list.push(u32::from_be_bytes([v[i], v[i+1], v[i+2], v[i+3]]));
+                }
+                out.push(PathAttr::Communities(list));
+            }
+            14 => {
+                // MP_REACH_NLRI (RFC 4760 §3).
+                if alen < 4 { return Err((BGP_ERR_UPDATE, 5)); }
+                let afi = u16::from_be_bytes([v[0], v[1]]);
+                let safi = v[2];
+                let nh_len = v[3] as usize;
+                if alen < 4 + nh_len + 1 { return Err((BGP_ERR_UPDATE, 5)); }
+                let next_hop = v[4..4+nh_len].to_vec();
+                // v[4+nh_len] is the reserved SNPA-count octet.
+                let nlri = v[4+nh_len+1..].to_vec();
+                out.push(PathAttr::MpReach { afi, safi, next_hop, nlri });
+            }
+            15 => {
+                if alen < 3 { return Err((BGP_ERR_UPDATE, 5)); }
+                let afi = u16::from_be_bytes([v[0], v[1]]);
+                out.push(PathAttr::MpUnreach { afi, safi: v[2], nlri: v[3..].to_vec() });
+            }
+            16 => {
+                if alen % 8 != 0 { return Err((BGP_ERR_UPDATE, 5)); }
+                let mut list = Vec::new();
+                for i in (0..alen).step_by(8) {
+                    let mut b = [0u8; 8];
+                    b.copy_from_slice(&v[i..i+8]);
+                    list.push(ExtendedCommunity(b));
+                }
+                out.push(PathAttr::ExtCommunities(list));
+            }
+            22 => {
+                match PmsiTunnel::decode(v) {
+                    Some(p) => out.push(PathAttr::Pmsi(p)),
+                    None => return Err((BGP_ERR_UPDATE, 5)),
+                }
+            }
             17 => {
                 // AS4_PATH (RFC 6793): an AS_PATH of 4-byte ASNs,
                 // positional with the AS_PATH already parsed: each
@@ -858,10 +1020,10 @@ fn parse_attrs(b: &[u8]) -> Result<Vec<PathAttr>, (u8, u8)> {
                 }
             }
             _ => {
-                // Unknown attribute: kept verbatim when transitive
-                // (flag 0x80 clear means optional; well-known unknown
-                // attributes are an error per RFC 4271 §6.3).
-                if flags & 0x40 != 0 {
+                // Unknown attribute: optional (0x80 set) unknowns are
+                // kept verbatim; a well-known (0x80 clear) unknown is
+                // an error per RFC 4271 §6.3. (0x40 is Transitive.)
+                if flags & 0x80 == 0 {
                     return Err((BGP_ERR_UPDATE, 2)); // unrecognized well-known
                 }
                 out.push(PathAttr::Unknown(code, v.to_vec()));
@@ -1236,6 +1398,7 @@ fn connect_bound(
     dst: u32,
     port: u16,
     timeout_ms: u64,
+    ttl: u8,
 ) -> std::io::Result<TcpStream> {
     use std::os::unix::io::FromRawFd;
 
@@ -1273,6 +1436,7 @@ fn connect_bound(
         fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
         fn getsockopt(fd: i32, level: i32, optname: i32, optval: *mut i32, optlen: *mut u32)
             -> i32;
+        fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const i32, optlen: u32) -> i32;
         fn close(fd: i32) -> i32;
     }
 
@@ -1287,6 +1451,10 @@ fn connect_bound(
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
+        // IP_TTL (IPPROTO_IP=0, IP_TTL=2): eBGP default 1,
+        // ebgp-multihop raises it, iBGP 255 (Cisco).
+        let ttl_val: i32 = ttl as i32;
+        setsockopt(fd, 0, 2, &ttl_val, size_of::<i32>() as u32);
         if let Some(src_ip) = src {
             let src_addr = sockaddr(src_ip, 0);
             if bind(fd, &src_addr, size_of::<SockaddrIn>() as u32) != 0 {
@@ -1380,7 +1548,10 @@ fn try_connect(
     // kernel would source the connect from its own choice and the
     // peer could not match the connection to this neighbour.
     let src = next_hop_for_peer(rt, peer_ip);
-    match connect_bound(src, peer_ip, peer_port, timeout_ms) {
+    let ttl = rt.bgp.neighbours.get(&peer_ip).map(|nb| {
+        if nb.is_ibgp(local_as) { 255 } else { nb.ebgp_multihop.unwrap_or(1) }
+    }).unwrap_or(1);
+    match connect_bound(src, peer_ip, peer_port, timeout_ms, ttl) {
         Ok(stream) => {
             if stream.set_nonblocking(true).is_err() {
                 if let Some(nb) = rt.bgp.neighbours.get_mut(&peer_ip) {
@@ -1397,7 +1568,11 @@ fn try_connect(
                 tx_buf: Vec::new(),
                 open_received: false,
             });
-            let open = encode_open(local_as, local_hold, our_id);
+            let families = desired_families(rt, peer_ip);
+            let open = encode_open_with_families(local_as, local_hold, our_id, &families);
+            if let Some(nb) = rt.bgp.neighbours.get_mut(&peer_ip) {
+                nb.advertised_families = families;
+            }
             let idx = conns[&peer_ip].len() - 1;
             if let Some(nb) = rt.bgp.neighbours.get_mut(&peer_ip) {
                 nb.state = BgpState_::OpenSent;
@@ -1467,6 +1642,27 @@ fn close_session(
         };
     }
     rt.bgp.pending.remove(&peer_ip);
+    rt.bgp.evpn_advertised.remove(&peer_ip);
+    rt.bgp.evpn_last_sent.retain(|(p, _), _| *p != peer_ip);
+    if let Some(nb) = rt.bgp.neighbours.get_mut(&peer_ip) {
+        nb.negotiated_families.clear();
+        nb.peer_caps.clear();
+    }
+    // Received MP/EVPN paths die with the session.
+    let mp_keys: Vec<(AddressFamily, Vec<u8>)> = rt.mpbgp.peers.get(&peer_ip)
+        .map(|peer| peer.paths.keys().cloned().collect())
+        .unwrap_or_default();
+    if !mp_keys.is_empty() {
+        if let Some(peer) = rt.mpbgp.peers.get_mut(&peer_ip) {
+            peer.paths.clear();
+        }
+        for key in mp_keys {
+            rt.mpbgp.best.remove(&key);
+            rt.mpbgp.backup.remove(&key);
+            rt.mpbgp.best_external.remove(&key);
+        }
+        crate::evpn::recompute_received(rt);
+    }
     if was_established || !rt.bgp.rib_in.is_empty() {
         withdraw_peer_paths(rt, peer_ip, now);
     }
@@ -1585,7 +1781,22 @@ pub fn tick(rt: &mut Router, io: &Io, now: Instant) {
                             }
                         }
                     }
+                    // Family set changed under a live session
+                    // (e.g. EVPN activated in stage 3): capabilities
+                    // only negotiate in OPEN, so reset and retry now.
+                    let desired = desired_families(rt, peer_ip);
+                    let advertised = rt.bgp.neighbours.get(&peer_ip)
+                        .map(|n| n.advertised_families.clone()).unwrap_or_default();
+                    if desired != advertised {
+                        rt.log_line(format!("bgp: resetting {} to renegotiate address families", format_ip(peer_ip)));
+                        close_session(rt, &mut conns, peer_ip, now, true);
+                        if let Some(nb) = rt.bgp.neighbours.get_mut(&peer_ip) {
+                            nb.connect_retry_at = Some(now);
+                        }
+                        continue;
+                    }
                     flush_pending(rt, &mut conns, peer_ip, now);
+                    flush_evpn(rt, &mut conns, peer_ip, now);
                 }
             }
             BgpState_::Connect => {
@@ -1728,6 +1939,15 @@ pub fn tick(rt: &mut Router, io: &Io, now: Instant) {
             close_session(rt, &mut conns, peer_ip, now, true);
         }
     }
+    // Initial sync in the same tick the session reached Established
+    // (advertise_all queued during I/O above).
+    let peers: Vec<u32> = rt.bgp.neighbours.keys().copied().collect();
+    for peer_ip in peers {
+        if rt.bgp.neighbours.get(&peer_ip).map(|n| n.state) == Some(BgpState_::Established) {
+            flush_pending(rt, &mut conns, peer_ip, now);
+            flush_evpn(rt, &mut conns, peer_ip, now);
+        }
+    }
     rt.bgp.conns = conns;
 }
 
@@ -1765,8 +1985,7 @@ fn dispatch_message(
             router_id,
             caps,
         } => {
-            let _ = caps; // capabilities parsed; multiprotocol ignored (IPv4 only)
-            process_open(rt, conns, peer_ip, conn_idx, version, my_as, hold, router_id, now)
+            process_open(rt, conns, peer_ip, conn_idx, version, my_as, hold, router_id, caps, now)
         }
         BgpMessage::Update {
             withdrawn,
@@ -1807,6 +2026,7 @@ fn process_open(
     my_as: u32,
     hold: u16,
     router_id: u32,
+    caps: Vec<(u8, Vec<u8>)>,
     now: Instant,
 ) -> bool {
     // The peer must be a configured neighbour; an OPEN from an
@@ -1859,23 +2079,33 @@ fn process_open(
         return true;
     }
 
-    let negotiated = if hold == 0 || local_hold == 0 {
+    let negotiated_hold = if hold == 0 || local_hold == 0 {
         0
     } else {
         hold.min(local_hold)
     };
+    // Negotiate MP families: ours ∩ peer capability. IPv4 unicast
+    // is implicit when the peer sent no MP capability at all.
+    let peer_families = peer_mp_families(&caps);
+    let desired = desired_families(rt, peer_ip);
+    let negotiated: Vec<AddressFamily> = desired.iter().copied().filter(|f| {
+        peer_families.contains(f)
+            || (peer_families.is_empty() && *f == AddressFamily::new(1, 1))
+    }).collect();
     if let Some(nb) = rt.bgp.neighbours.get_mut(&peer_ip) {
+        nb.peer_caps = caps;
+        nb.negotiated_families = negotiated;
         nb.peer_router_id = Some(router_id);
-        nb.negotiated_hold = negotiated;
-        nb.hold = negotiated;
+        nb.negotiated_hold = negotiated_hold;
+        nb.hold = negotiated_hold;
         nb.open_received = true;
         if let Some(list) = conns.get_mut(&peer_ip) {
             if let Some(conn) = list.get_mut(conn_idx) {
                 conn.open_received = true;
             }
         }
-        if negotiated > 0 {
-            nb.hold_deadline = Some(now + Duration::from_secs(negotiated as u64));
+        if negotiated_hold > 0 {
+            nb.hold_deadline = Some(now + Duration::from_secs(negotiated_hold as u64));
         } else {
             nb.hold_deadline = None;
         }
@@ -1895,7 +2125,11 @@ fn process_open(
     // already sent ours): the KEEPALIVE alone moves us on.
     match state {
         BgpState_::Idle | BgpState_::Connect | BgpState_::Active => {
-            let open = encode_open(local_as, local_hold, our_id);
+            let families = desired_families(rt, peer_ip);
+            let open = encode_open_with_families(local_as, local_hold, our_id, &families);
+            if let Some(nb) = rt.bgp.neighbours.get_mut(&peer_ip) {
+                nb.advertised_families = families;
+            }
             let open_sent = send_on_conn(conns, peer_ip, surv_idx, &open);
             let interval = rt
                 .bgp
@@ -2116,6 +2350,18 @@ fn process_update(
         send_notification(rt, conns, peer_ip, BGP_ERR_FSM, 0, &[], now);
         close_session(rt, conns, peer_ip, now, true);
         return true;
+    }
+    // MP-only UPDATE (RFC 4760): ORIGIN + AS_PATH required,
+    // NEXT_HOP is carried inside MP_REACH, not as an attribute.
+    let has_mp = attrs.iter().any(|a| matches!(a, PathAttr::MpReach { .. }));
+    if has_mp && nlri.is_empty() {
+        let has_origin = attrs.iter().any(|a| matches!(a, PathAttr::Origin(_)));
+        let has_aspath = attrs.iter().any(|a| matches!(a, PathAttr::AsPath(_)));
+        if !has_origin || !has_aspath {
+            send_notification(rt, conns, peer_ip, BGP_ERR_UPDATE, 3, &[], now);
+            close_session(rt, conns, peer_ip, now, true);
+            return true;
+        }
     }
     // Required well-known attributes when NLRI is present (RFC 4271 §6.3).
     if !nlri.is_empty() {
@@ -2432,6 +2678,84 @@ fn flush_pending(
     }
 }
 
+
+/// Send the EVPN Adj-RIB-Out diff for one peer: desired originated
+/// routes (crate::evpn) vs what we already advertised. Withdrawals
+/// go immediately; a changed route with the same NLRI waits out the
+/// per-prefix MRAI, a brand-new NLRI goes now.
+fn flush_evpn(rt: &mut Router, conns: &mut HashMap<u32, Vec<BgpConn>>, peer_ip: u32, now: Instant) {
+    let Some(nb) = rt.bgp.neighbours.get(&peer_ip) else { return };
+    if nb.state != BgpState_::Established {
+        return;
+    }
+    if !nb.negotiated_families.contains(&AddressFamily::evpn()) {
+        return;
+    }
+    let ibgp = is_ibgp(rt, peer_ip);
+    let mrai = if ibgp { rt.bgp.mrai_ibgp_secs } else { rt.bgp.mrai_ebgp_secs } as u64;
+    let desired: HashMap<Vec<u8>, crate::evpn::EvpnRoute> = crate::evpn::desired_originated(rt)
+        .into_iter().map(|r| (r.key(), r)).collect();
+    let advertised = rt.bgp.evpn_advertised.entry(peer_ip).or_default().clone();
+    // Withdrawals.
+    let mut withdrawn: Vec<Vec<u8>> = Vec::new();
+    for key in advertised.keys() {
+        if !desired.contains_key(key) {
+            withdrawn.push(key.clone());
+        }
+    }
+    if !withdrawn.is_empty() {
+        let mut raw = Vec::new();
+        for k in &withdrawn { raw.extend_from_slice(k); }
+        let bytes = encode_update(&[], &[PathAttr::MpUnreach { afi: 25, safi: 70, nlri: raw }], &[]);
+        if send_on_conn(conns, peer_ip, 0, &bytes) {
+            if let Some(nb) = rt.bgp.neighbours.get_mut(&peer_ip) { nb.msg_sent += 1; }
+            if let Some(adj) = rt.bgp.evpn_advertised.get_mut(&peer_ip) {
+                for k in &withdrawn { adj.remove(k); }
+            }
+        }
+    }
+    // Announcements (grouped one route per UPDATE: attributes differ
+    // per VNI/PMSI, and route counts here are small).
+    for (key, route) in &desired {
+        let already = advertised.get(key);
+        if already == Some(route) {
+            continue;
+        }
+        if already.is_some() {
+            // Changed route, same NLRI: per-prefix MRAI.
+            if let Some(last) = rt.bgp.evpn_last_sent.get(&(peer_ip, key.clone())) {
+                if now.duration_since(*last) < Duration::from_secs(mrai) {
+                    continue;
+                }
+            }
+        }
+        let mut as_path = Vec::new();
+        if !ibgp {
+            as_path.push(rt.bgp.local_as);
+        }
+        let mut attrs = vec![PathAttr::Origin(0), PathAttr::AsPath(as_path)];
+        if ibgp {
+            attrs.push(PathAttr::LocalPref(100));
+        }
+        attrs.push(PathAttr::ExtCommunities(route.ext_communities.clone()));
+        if let Some(pmsi) = &route.pmsi {
+            attrs.push(PathAttr::Pmsi(pmsi.clone()));
+        }
+        attrs.push(PathAttr::MpReach {
+            afi: 25,
+            safi: 70,
+            next_hop: route.next_hop.to_be_bytes().to_vec(),
+            nlri: key.clone(),
+        });
+        let bytes = encode_update(&[], &attrs, &[]);
+        if send_on_conn(conns, peer_ip, 0, &bytes) {
+            if let Some(nb) = rt.bgp.neighbours.get_mut(&peer_ip) { nb.msg_sent += 1; }
+            rt.bgp.evpn_advertised.entry(peer_ip).or_default().insert(key.clone(), route.clone());
+            rt.bgp.evpn_last_sent.insert((peer_ip, key.clone()), now);
+        }
+    }
+}
+
 /// Build the UPDATE advertising `path` to `peer_ip` (RFC 4271 §9.2):
 /// eBGP peers get our AS prepended and NEXT_HOP rewritten to our
 /// address towards them; iBGP peers keep AS_PATH and NEXT_HOP and
@@ -2442,7 +2766,8 @@ fn build_update_for_peer(rt: &Router, peer_ip: u32, prefix: u32, len: u8, path: 
     if !ibgp {
         as_path.insert(0, rt.bgp.local_as);
     }
-    let next_hop = if ibgp {
+    let next_hop_self = rt.bgp.neighbours.get(&peer_ip).map(|n| n.next_hop_self).unwrap_or(false);
+    let next_hop = if ibgp && !next_hop_self {
         path.next_hop
     } else {
         next_hop_for_peer(rt, peer_ip).unwrap_or(path.next_hop)
@@ -2555,13 +2880,94 @@ fn apply_update(
             }
         }
     }
+
+    // MP_REACH / MP_UNREACH (EVPN AFI 25/SAFI 70 here; other
+    // families are stored only when negotiated, else dropped).
+    let ext_communities: Vec<ExtendedCommunity> = attrs.iter().find_map(|a| match a {
+        PathAttr::ExtCommunities(list) => Some(list.clone()),
+        _ => None,
+    }).unwrap_or_default();
+    let communities: Vec<crate::mpbgp::Community> = attrs.iter().find_map(|a| match a {
+        PathAttr::Communities(list) => Some(list.iter().map(|c| crate::mpbgp::Community(*c)).collect()),
+        _ => None,
+    }).unwrap_or_default();
+    let pmsi: Option<PmsiTunnel> = attrs.iter().find_map(|a| match a {
+        PathAttr::Pmsi(p) => Some(p.clone()),
+        _ => None,
+    });
+    let negotiated: Vec<AddressFamily> = rt.bgp.neighbours.get(&peer_ip)
+        .map(|n| n.negotiated_families.clone()).unwrap_or_default();
+    let mut evpn_changed = false;
+    if !as_path.contains(&local_as) {
+        for attr in &attrs {
+            match attr {
+                PathAttr::MpReach { afi, safi, next_hop: nh, nlri: raw } => {
+                    let af = AddressFamily::new(*afi, *safi);
+                    if !negotiated.contains(&af) {
+                        rt.log_line(format!("bgp: dropping MP_REACH {}/{} from {}: not negotiated", afi, safi, format_ip(peer_ip)));
+                        continue;
+                    }
+                    let nh_ip: u32 = if nh.len() == 4 {
+                        u32::from_be_bytes([nh[0], nh[1], nh[2], nh[3]])
+                    } else { 0 };
+                    // Ensure the mpbgp peer record exists with the family.
+                    let entry = rt.mpbgp.peers.entry(peer_ip).or_insert_with(|| crate::mpbgp::MpPeer::new(peer_ip, remote_as));
+                    if !entry.families.contains(&af) {
+                        entry.families.push(af);
+                    }
+                    for (raw_nlri, decoded) in EvpnNlri::split_wire(raw) {
+                        let labels = decoded.as_ref().and_then(|d| d.vni()).map(|v| vec![v]).unwrap_or_default();
+                        let rd = decoded.as_ref().map(|d| d.rd());
+                        let path = MpPath {
+                            nlri: raw_nlri,
+                            af,
+                            rd,
+                            next_hop: nh_ip as u128,
+                            next_hop_v6: false,
+                            local_pref,
+                            as_path_len: as_path.len(),
+                            as_path: as_path.clone(),
+                            pmsi: pmsi.clone(),
+                            med,
+                            origin,
+                            external: remote_as != local_as,
+                            peer_id,
+                            peer_ip,
+                            communities: communities.clone(),
+                            ext_communities: ext_communities.clone(),
+                            large_communities: Vec::new(),
+                            path_id: None,
+                            labels,
+                            stale: false,
+                        };
+                        if rt.mpbgp.receive_path(peer_ip, path).is_ok() {
+                            evpn_changed = true;
+                        }
+                    }
+                }
+                PathAttr::MpUnreach { afi, safi, nlri: raw } => {
+                    let af = AddressFamily::new(*afi, *safi);
+                    for (raw_nlri, _) in EvpnNlri::split_wire(raw) {
+                        if rt.mpbgp.withdraw_path(peer_ip, af, &raw_nlri).is_ok() {
+                            evpn_changed = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if evpn_changed {
+        crate::evpn::recompute_received(rt);
+    }
     if let Some(nb) = rt.bgp.neighbours.get_mut(&peer_ip) {
         nb.prefixes_rcvd = rt
             .bgp
             .rib_in
             .iter()
             .filter(|p| p.learned_from == peer_ip)
-            .count() as u32;
+            .count() as u32
+            + rt.mpbgp.peers.get(&peer_ip).map(|p| p.paths.len() as u32).unwrap_or(0);
     }
     for (prefix, len) in affected {
         recompute_best(rt, prefix, len, now);
@@ -3191,6 +3597,61 @@ mod tests {
     #[test]
     fn two_instance_iosxe_iosxe_established_and_network_route() {
         assert_pair_converges(Flavour::Iosxe, Flavour::Iosxe, 17923);
+    }
+
+    #[test]
+    fn two_instance_evpn_type2_type3_exchange() {
+        // Cross-AS leaves (65001/65002) over real TCP: EVPN AF
+        // negotiated in OPEN, Type 3 flood list + Type 2 MAC/IP
+        // installed on both sides.
+        let (mut a, mut b) = bgp_pair(Flavour::Eos, Flavour::Iosxe, 17924);
+        let io = Io::capture();
+        for (rt, peer, ras, src, vlan, mac, host) in [
+            (&mut a, ip("127.0.0.2"), 65002u32, ip("127.0.0.1"), 10u16, [0x02,0,0,0,0,0x11], ip("10.10.1.11")),
+            (&mut b, ip("127.0.0.1"), 65001u32, ip("127.0.0.2"), 110u16, [0x02,0,0,0,0,0x12], ip("10.10.1.12")),
+        ] {
+            rt.features.enable_with_deps("evpn").unwrap();
+            rt.mpbgp.local_as = rt.bgp.local_as;
+            let p = rt.mpbgp.peers.entry(peer).or_insert_with(|| crate::mpbgp::MpPeer::new(peer, ras));
+            if !p.families.contains(&crate::mpbgp::AddressFamily::evpn()) {
+                p.families.push(crate::mpbgp::AddressFamily::evpn());
+            }
+            rt.vxlan.set_source(src);
+            rt.vxlan.add_vni(10010, Some(vlan), "default", None, None);
+            if let Some(v) = rt.vxlan.vnis.get_mut(&10010) {
+                v.flood_mode = crate::vxlan::FloodMode::Evpn;
+                v.evpn_enabled = true;
+                v.rd_auto = true;
+                v.rt_auto = true;
+            }
+            rt.vxlan.learn_local(vlan, mac, 1, Some(host), Instant::now());
+        }
+        start(&mut a, &io);
+        start(&mut b, &io);
+        let mut now = Instant::now();
+        let mut ok = false;
+        for _ in 0..400 {
+            now += Duration::from_secs(1);
+            tick(&mut a, &io, now);
+            tick(&mut b, &io, now);
+            std::thread::sleep(Duration::from_millis(5));
+            let a_flood = a.vxlan.flood_list(10010);
+            let b_flood = b.vxlan.flood_list(10010);
+            let a_mac = a.vxlan.mac_table.get(&(crate::vxlan::MacDomain::Vni(10010), [0x02,0,0,0,0,0x12]));
+            let b_mac = b.vxlan.mac_table.get(&(crate::vxlan::MacDomain::Vni(10010), [0x02,0,0,0,0,0x11]));
+            if a_flood == vec![ip("127.0.0.2")] && b_flood == vec![ip("127.0.0.1")]
+                && a_mac.map(|e| (e.from_evpn, e.ip)) == Some((true, Some(ip("10.10.1.12"))))
+                && b_mac.map(|e| (e.from_evpn, e.ip)) == Some((true, Some(ip("10.10.1.11")))) {
+                ok = true;
+                break;
+            }
+        }
+        assert!(ok, "EVPN exchange did not converge: a flood {:?} b flood {:?} a mac {:?} b mac {:?}",
+            a.vxlan.flood_list(10010), b.vxlan.flood_list(10010),
+            a.vxlan.mac_table.keys().collect::<Vec<_>>(), b.vxlan.mac_table.keys().collect::<Vec<_>>());
+        // Negotiated family recorded both sides.
+        assert!(a.bgp.neighbours[&ip("127.0.0.2")].negotiated_families.contains(&crate::mpbgp::AddressFamily::evpn()));
+        assert!(b.bgp.neighbours[&ip("127.0.0.1")].negotiated_families.contains(&crate::mpbgp::AddressFamily::evpn()));
     }
 
     #[test]

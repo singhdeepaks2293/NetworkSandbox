@@ -106,6 +106,13 @@ pub struct Io {
     captured: Mutex<Vec<(usize, Vec<u8>)>>,
     /// Ports whose sockets could not be opened; retried only on demand.
     warned: Mutex<HashSet<usize>>,
+    /// UDP/4789 sink socket (VXLAN): bound while VXLAN is enabled so
+    /// the kernel does not answer ICMP port-unreachable for VXLAN
+    /// packets addressed to our VTEP loopback. Decapsulation itself
+    /// happens on the AF_PACKET path; this socket only drains.
+    vxlan_sink: Mutex<Option<std::net::UdpSocket>>,
+    /// Sink bind failure already logged.
+    vxlan_sink_warned: Mutex<bool>,
 }
 
 impl Io {
@@ -117,6 +124,8 @@ impl Io {
             tx: Mutex::new(HashMap::new()),
             captured: Mutex::new(Vec::new()),
             warned: Mutex::new(HashSet::new()),
+            vxlan_sink: Mutex::new(None),
+            vxlan_sink_warned: Mutex::new(false),
         })
     }
 
@@ -142,6 +151,8 @@ impl Io {
             tx: Mutex::new(HashMap::new()),
             captured: Mutex::new(Vec::new()),
             warned: Mutex::new(HashSet::new()),
+            vxlan_sink: Mutex::new(None),
+            vxlan_sink_warned: Mutex::new(false),
         })
     }
 
@@ -325,6 +336,26 @@ fn open_socket(ifname: &str) -> io::Result<RawFd> {
         unsafe { libc::close(fd) };
         return Err(err);
     }
+
+    // Promiscuous receive: L2 bridging (access VLAN -> VNI) must see
+    // host-to-host unicast whose destination MAC is not ours. Without
+    // PACKET_MR_PROMISC the kernel only delivers frames addressed to
+    // this interface's MAC, broadcast, or subscribed multicast.
+    // Failure is non-fatal (routed operation still works); bridging
+    // of foreign unicast then silently degrades, so log via errno
+    // being ignored here — attach() has no error channel for it.
+    let mut mreq: libc::packet_mreq = unsafe { std::mem::zeroed() };
+    mreq.mr_ifindex = idx as libc::c_int;
+    mreq.mr_type = libc::PACKET_MR_PROMISC as u16;
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_PACKET,
+            libc::PACKET_ADD_MEMBERSHIP,
+            &mreq as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::packet_mreq>() as libc::socklen_t,
+        );
+    }
     Ok(fd)
 }
 
@@ -457,10 +488,48 @@ pub fn poll_links(rt: &mut Router) -> bool {
     changed
 }
 
+
+/// Bind/drain the UDP/4789 sink while VXLAN is enabled (see Io).
+fn vxlan_sink_tick(rt: &mut Router, io: &Io) {
+    if !io.enabled || io.capture {
+        return;
+    }
+    let want = rt.features.is_enabled("vxlan") && rt.vxlan.source_ip.is_some();
+    if let Ok(mut slot) = io.vxlan_sink.lock() {
+        if want && slot.is_none() {
+            match std::net::UdpSocket::bind(("0.0.0.0", crate::vxlan::VXLAN_PORT)) {
+                Ok(sock) => {
+                    let _ = sock.set_nonblocking(true);
+                    *slot = Some(sock);
+                    rt.log_line("vxlan: UDP 4789 sink bound (kernel ICMP-unreachable suppression)".to_string());
+                }
+                Err(e) => {
+                    if let Ok(mut warned) = io.vxlan_sink_warned.lock() {
+                        if !*warned {
+                            *warned = true;
+                            rt.log_line(format!("vxlan: cannot bind UDP 4789 sink: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+        if !want {
+            *slot = None;
+        }
+        if let Some(sock) = slot.as_ref() {
+            let mut buf = [0u8; 65536];
+            while sock.recv(&mut buf).is_ok() {}
+        }
+    }
+}
+
 /// Periodic dataplane work (1 s tick): ARP/ND expiry, protocol ticks,
 /// LLDP/CDP advertisements, HA tick, syslog flush.
 pub fn tick(rt: &mut Router, io: &Io, now: Instant) {
     arp::tick(rt, now);
+    // MAC ageing before BGP so EVPN withdrawals go out this tick.
+    crate::bridge::tick(rt, now);
+    vxlan_sink_tick(rt, io);
     crate::ospf::tick(rt, io, now);
     crate::bgp::tick(rt, io, now);
     // Groups configured while their interface was down start when
@@ -789,6 +858,13 @@ pub fn handle_frame_with_bypass(
         iface.counters.rx_bytes += data.len() as u64;
     }
     rt.counters.rx_packets += 1;
+
+    // 2b. L2 bridging on access ports (IEEE 802.1Q): learn, forward,
+    // flood, VXLAN-encapsulate. Link-local control and frames
+    // addressed to this router fall through to the L3 stack.
+    if crate::bridge::on_frame(rt, io, port, data, &eth) {
+        return;
+    }
 
     // 3. ARP (ethertype 0x0806).
     if eth.ethertype == ETHERTYPE_ARP {

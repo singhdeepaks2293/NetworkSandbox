@@ -84,6 +84,9 @@ pub enum Mode {
     VrfAf(String),
     /// `line vty ...` / `line console 0`.
     LineConfig(String),
+    /// EVPN instance context: EOS `vlan <v>` under `router bgp`,
+    /// IOS-XE `l2vpn evpn instance <v> vlan-based`. Carries local VLAN.
+    EvpnInstance(u16, bool), // (local vlan, exit-to-router-bgp)
     /// Phase 2: `router isis <tag>`.
     RouterIsis(String),
     /// Phase 2: `router eigrp <as>` / `router eigrp <name>`.
@@ -162,6 +165,9 @@ pub enum Mode {
     IpSecurityProfile(String),
     /// `interface Tunnel<n>`.
     Tunnel(u32),
+    /// VXLAN interface config: EOS `interface Vxlan1`, IOS-XE
+    /// `interface nve1` (the unit number, normally 1).
+    Vxlan(u32),
 }
 
 /// A pending interactive prompt: the next line is the answer, not a
@@ -212,8 +218,18 @@ impl Session {
 
 /// The prompt for the router's current session mode.
 pub fn prompt(rt: &Router) -> String {
+    prompt_for(rt, &rt.session.mode)
+}
+
+/// The prompt for a specific session (per-connection console sessions
+/// each carry their own mode; see `execute_with_session`).
+pub fn prompt_with(rt: &Router, sess: &Session) -> String {
+    prompt_for(rt, &sess.mode)
+}
+
+fn prompt_for(rt: &Router, mode: &Mode) -> String {
     let host = rt.hostname.as_str();
-    match &rt.session.mode {
+    match mode {
         Mode::UserExec => format!("{}>", host),
         Mode::PrivExec => format!("{}#", host),
         Mode::GlobalConfig => format!("{}(config)#", host),
@@ -296,6 +312,14 @@ pub fn prompt(rt: &Router) -> String {
             Flavour::Eos => format!("{}(config-if-Tunnel{})#", host, n),
             Flavour::Iosxe => format!("{}(config-if)#", host),
         },
+        Mode::Vxlan(n) => match rt.flavour {
+            Flavour::Eos => format!("{}(config-if-Vxlan{})#", host, n),
+            Flavour::Iosxe => format!("{}(config-if)#", host),
+        },
+        Mode::EvpnInstance(..) => match rt.flavour {
+            Flavour::Eos => format!("{}(config-router-bgp-vlan)#", host),
+            Flavour::Iosxe => format!("{}(config-evpn-evi)#", host),
+        },
     }
 }
 
@@ -345,6 +369,25 @@ pub fn execute(rt: &mut Router, io: &Io, line: &str) -> Vec<String> {
         // that need the encoded datagram call `flush_traps`
         // themselves and assert on the returned `TrapDelivery`s.
     }
+    out
+}
+
+/// Execute one CLI line in a caller-owned session (one per console
+/// connection). The session is swapped into `rt.session` for the
+/// duration — handlers that read `rt.session` (mode/privilege/history
+/// mirror in `dispatch`) see the live session — then swapped back, so
+/// connections cannot leak mode, privilege, history or the `ended`
+/// flag into each other. `load_config` keeps using the router's own
+/// session via [`execute`].
+pub fn execute_with_session(
+    rt: &mut Router,
+    io: &Io,
+    sess: &mut Session,
+    line: &str,
+) -> Vec<String> {
+    std::mem::swap(&mut rt.session, sess);
+    let out = execute(rt, io, line);
+    std::mem::swap(&mut rt.session, sess);
     out
 }
 
@@ -444,6 +487,8 @@ fn dispatch(rt: &mut Router, io: &Io, sess: &mut Session, line: &str) -> Vec<Str
         | Mode::SessionConfig(_)
         | Mode::IfRange(_)
         | Mode::PortChannel(_)
+        | Mode::Vxlan(_)
+        | Mode::EvpnInstance(..)
         | Mode::Svi(_) => match crate::phase2_wire::mode_hook(rt, io, sess, &toks, false) {
             Some(out) => out,
             None => invalid(rt),
@@ -461,7 +506,7 @@ fn answer_pending(
     match pending {
         Pending::EnablePassword => {
             let ok = match &rt.enable_secret {
-                Some(secret) => line == secret.as_str(),
+                Some(secret) => secret_matches(line, secret),
                 None => true,
             };
             if ok {
@@ -934,6 +979,8 @@ fn mode_help_entries(sess: &Session) -> (&'static str, Vec<HelpEntry>) {
         | Mode::SessionConfig(_)
         | Mode::IfRange(_)
         | Mode::PortChannel(_)
+        | Mode::Vxlan(_)
+        | Mode::EvpnInstance(..)
         | Mode::Svi(_) => match crate::phase2_wire::mode_help(&sess.mode) {
             Some((title, entries)) => (title, entries),
             None => ("Configuration commands:", Vec::new()),
@@ -1147,7 +1194,7 @@ fn cmd_enable(rt: &mut Router, sess: &mut Session, args: &[&str]) -> Vec<String>
             if args.is_empty() {
                 sess.pending = Some(Pending::EnablePassword);
                 vec!["Password:".to_string()]
-            } else if args[0] == secret {
+            } else if secret_matches(args[0], &secret) {
                 sess.mode = Mode::PrivExec;
                 sess.privilege = 15;
                 Vec::new()
@@ -2264,6 +2311,20 @@ fn cmd_interface(rt: &mut Router, sess: &mut Session, args: &[&str], negate: boo
     // flavours. Entering the mode creates the tunnel entry.
     if let Some(n) = parse_tunnel_iface(name, args) {
         crate::wire_w4::enter_tunnel_mode(rt, sess, n);
+        return Vec::new();
+    }
+    // EOS `interface Vxlan1` / IOS-XE `interface nve1` (wrong-flavour
+    // names are invalid, like the real CLIs).
+    let vxlan_if = match rt.flavour {
+        Flavour::Eos => name.strip_prefix("Vxlan").and_then(|n| n.parse::<u32>().ok()),
+        Flavour::Iosxe => name.strip_prefix("nve").and_then(|n| n.parse::<u32>().ok()),
+    };
+    if let Some(n) = vxlan_if {
+        if n == 0 {
+            return invalid(rt);
+        }
+        enable_feature_quiet(rt, "vxlan");
+        sess.mode = Mode::Vxlan(n);
         return Vec::new();
     }
     if let Some(idx) = Flavour::parse_loopback(name) {
@@ -3904,7 +3965,7 @@ fn config_if(
             Vec::new()
         }
         Ok(14) => cmd_standby(rt, io, &ifref, &toks[1..], negate),
-        Ok(15) => cmd_switchport(rt, &ifref, negate),
+        Ok(15) => cmd_switchport(rt, &ifref, &toks[1..], negate),
         Ok(16) => cmd_vrf_if(rt, &ifref, &toks[1..], negate),
         Ok(17) => cmd_vrrp(rt, io, &ifref, &toks[1..], negate),
         Ok(_) => unreachable!(),
@@ -4651,21 +4712,77 @@ fn cmd_snmp_if(rt: &mut Router, ifref: &IfRef, args: &[&str], negate: bool) -> V
     Vec::new()
 }
 
-/// `switchport` / `no switchport` (EOS only).
-fn cmd_switchport(rt: &mut Router, ifref: &IfRef, negate: bool) -> Vec<String> {
-    if rt.flavour != Flavour::Eos {
-        return invalid(rt);
-    }
+/// Access-port configuration, both flavours:
+/// EOS: `switchport`, `switchport access vlan <n>`, `no switchport`
+/// (routed), `no switchport access vlan`.
+/// IOS-XE: `switchport mode access`, `switchport access vlan <n>`,
+/// `no switchport` (routed). Trunk mode is NOT IMPLEMENTED.
+fn cmd_switchport(rt: &mut Router, ifref: &IfRef, args: &[&str], negate: bool) -> Vec<String> {
     let idx = match ifref {
         IfRef::Port(i) => *i,
         IfRef::Loopback(_) => return invalid(rt),
     };
-    if !negate && rt.interfaces[idx - 1].ipv4.is_some() {
-        return invalid(rt); // cannot switchport an interface with an IP
+    let has_ip = rt.interfaces[idx - 1].ipv4.is_some();
+    match args {
+        [] => {
+            // EOS bare `switchport` / `no switchport`; IOS-XE only
+            // the negation (routed port) is a real form.
+            if rt.flavour == Flavour::Iosxe && !negate {
+                return invalid(rt);
+            }
+            if !negate && has_ip {
+                return invalid(rt);
+            }
+            rt.interfaces[idx - 1].switchport = !negate;
+            if negate {
+                rt.interfaces[idx - 1].access_vlan = None;
+            }
+            mark_dirty(rt);
+            Vec::new()
+        }
+        ["mode", "access"] => {
+            if rt.flavour != Flavour::Iosxe {
+                return invalid(rt);
+            }
+            if !negate && has_ip {
+                return invalid(rt);
+            }
+            rt.interfaces[idx - 1].switchport = !negate;
+            if negate {
+                rt.interfaces[idx - 1].access_vlan = None;
+            }
+            mark_dirty(rt);
+            Vec::new()
+        }
+        ["mode", "trunk"] => {
+            vec!["% switchport mode trunk is not implemented (access ports only)".to_string()]
+        }
+        ["access", "vlan", n] => {
+            if negate {
+                rt.interfaces[idx - 1].access_vlan = None;
+                mark_dirty(rt);
+                return Vec::new();
+            }
+            let vlan: u16 = match n.parse() {
+                Ok(v) if (1..=4094).contains(&v) => v,
+                _ => return invalid(rt),
+            };
+            if has_ip {
+                return invalid(rt);
+            }
+            enable_feature_quiet(rt, "l2-bridging");
+            rt.interfaces[idx - 1].switchport = true;
+            rt.interfaces[idx - 1].access_vlan = Some(vlan);
+            mark_dirty(rt);
+            Vec::new()
+        }
+        ["access", "vlan"] if negate => {
+            rt.interfaces[idx - 1].access_vlan = None;
+            mark_dirty(rt);
+            Vec::new()
+        }
+        _ => invalid(rt),
     }
-    rt.interfaces[idx - 1].switchport = !negate;
-    mark_dirty(rt);
-    Vec::new()
 }
 
 /// `vrf forwarding <name>` (IOS-XE) / `vrf <name>` (EOS).
@@ -5784,6 +5901,19 @@ fn cmd_bgp_neighbor(rt: &mut Router, args: &[&str], negate: bool) -> Vec<String>
                     }
                     None => invalid(rt),
                 }
+            } else if let Some(lb_idx) = Flavour::parse_loopback(args[2]) {
+                let src = match rt.loopbacks.get(lb_idx).and_then(|l| l.ipv4) {
+                    Some((ip, _)) => ip,
+                    None => return invalid(rt),
+                };
+                match rt.bgp.neighbours.get_mut(&ip) {
+                    Some(n) => {
+                        n.update_source = Some(src);
+                        mark_dirty(rt);
+                        Vec::new()
+                    }
+                    None => invalid(rt),
+                }
             } else if let Some(idx) = iface_by_name(rt, args[2]) {
                 let src = match rt.interfaces[idx - 1].ipv4 {
                     Some((ip, _)) => ip,
@@ -5917,6 +6047,30 @@ fn cmd_bgp_neighbor(rt: &mut Router, args: &[&str], negate: bool) -> Vec<String>
                     }
                     None => invalid(rt),
                 }
+            }
+        }
+        "ebgp-multihop" => {
+            if negate {
+                match rt.bgp.neighbours.get_mut(&ip) {
+                    Some(n) => { n.ebgp_multihop = None; mark_dirty(rt); Vec::new() }
+                    None => invalid(rt),
+                }
+            } else {
+                // Cisco: `ebgp-multihop [<ttl>]`, default TTL 255.
+                let ttl: u8 = if args.len() == 2 { 255 } else if args.len() == 3 {
+                    match args[2].parse::<u8>() { Ok(t) if t >= 1 => t, _ => return invalid(rt) }
+                } else { return invalid(rt) };
+                match rt.bgp.neighbours.get_mut(&ip) {
+                    Some(n) => { n.ebgp_multihop = Some(ttl); mark_dirty(rt); Vec::new() }
+                    None => invalid(rt),
+                }
+            }
+        }
+        "next-hop-self" => {
+            if args.len() != 2 { return invalid(rt); }
+            match rt.bgp.neighbours.get_mut(&ip) {
+                Some(n) => { n.next_hop_self = !negate; mark_dirty(rt); Vec::new() }
+                None => invalid(rt),
             }
         }
         _ => invalid(rt), // `activate` is address-family only.
@@ -6527,6 +6681,45 @@ mod tests {
         assert_eq!(rt.enable_secret.as_deref(), Some("md5$0123456789abcdef"));
         run_ok(&mut rt, &io, "no enable secret");
         assert!(rt.enable_secret.is_none());
+    }
+
+    #[test]
+    fn enable_secret_prompt_and_inline() {
+        // Correct password works via prompt and inline; wrong fails.
+        let (mut rt, io) = config_rt(Flavour::Eos);
+        run_ok(&mut rt, &io, "enable secret hunter2");
+        run_ok(&mut rt, &io, "end");
+        run_ok(&mut rt, &io, "disable");
+        let out = execute(&mut rt, &io, "enable");
+        assert!(out.iter().any(|l| l.contains("Password")), "{out:?}");
+        execute(&mut rt, &io, "wrong");
+        assert_eq!(rt.session.privilege, 1);
+        execute(&mut rt, &io, "enable hunter2");
+        assert_eq!(rt.session.privilege, 15);
+        run_ok(&mut rt, &io, "disable");
+        execute(&mut rt, &io, "enable wrong");
+        assert_eq!(rt.session.privilege, 1);
+    }
+
+    #[test]
+    fn per_connection_session_isolation() {
+        let io = crate::dataplane::Io::capture();
+        let mut rt = Router::with_test_ports(Flavour::Eos, 2);
+        let mut a = Session::new();
+        let mut b = Session::new();
+        execute_with_session(&mut rt, &io, &mut a, "enable");
+        execute_with_session(&mut rt, &io, &mut a, "configure terminal");
+        assert_eq!(a.mode, Mode::GlobalConfig);
+        // b unaffected: still user exec, privilege 1.
+        assert_eq!(b.mode, Mode::UserExec);
+        assert_eq!(b.privilege, 1);
+        execute_with_session(&mut rt, &io, &mut b, "exit");
+        assert!(b.ended);
+        assert!(!a.ended);
+        // Fresh connection after exit works.
+        let mut c = Session::new();
+        execute_with_session(&mut rt, &io, &mut c, "enable");
+        assert_eq!(c.privilege, 15);
     }
 
     #[test]

@@ -213,6 +213,9 @@ pub struct Interface {
     /// CLI-contract addition (cli.rs): EOS `switchport` /
     /// `no switchport`.
     pub switchport: bool,
+    /// Access VLAN for L2 bridging (`switchport access vlan <n>`),
+    /// `None` for a routed port or a switchport with no access VLAN.
+    pub access_vlan: Option<u16>,
     /// `snmp trap link-status` (IOS-XE) / `snmp trap link-change`
     /// (EOS) configured.
     ///
@@ -257,6 +260,7 @@ impl Interface {
             lldp_rx: false,
             cdp_enabled: false,
             switchport: true,
+            access_vlan: None,
             // Vendor default: linkUp/linkDown traps are ON by
             // default on both flavours (traps.rs `vendor_default_on`).
             snmp_trap_link_change: true,
@@ -1273,6 +1277,12 @@ impl Router {
     /// from `/sys/class/net` when available, else derived as a
     /// locally-administered address from the system MAC.
     pub fn add_port(&mut self, ifname: &str) -> usize {
+        // Idempotent: the periodic interface re-scan (lib.rs) calls this
+        // for every discovered name each second; without the dedupe the
+        // port list (and AF_PACKET sockets) grew without bound.
+        if let Some(existing) = self.interfaces.iter().find(|i| i.ifname == ifname) {
+            return existing.index;
+        }
         let index = self.interfaces.len() + 1;
         let mac = read_iface_mac(ifname).unwrap_or_else(|| {
             let mut m = self.system_mac;
@@ -1527,6 +1537,15 @@ mod tests {
         assert!(!xe.interfaces[0].oper_up());
         xe.interfaces[0].admin_up = true;
         assert!(xe.interfaces[0].oper_up());
+    }
+
+    #[test]
+    fn add_port_is_idempotent() {
+        let mut rt = Router::with_test_ports(Flavour::Eos, 2);
+        let before = rt.interfaces.len();
+        assert_eq!(rt.add_port("eth1"), 1);
+        assert_eq!(rt.add_port("eth2"), 2);
+        assert_eq!(rt.interfaces.len(), before);
     }
 
     #[test]

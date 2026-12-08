@@ -71,7 +71,7 @@ use crate::phase2_common::{Route6Update, RouteUpdate};
 use crate::phase2_wire::ForwardAction;
 use crate::srv6::{Srh, Srv6Behaviour};
 use crate::tunnel::{GreHeader, NhrpPacket};
-use crate::vxlan::VXLAN_PORT;
+use crate::vxlan::{FloodMode, VXLAN_PORT};
 
 /// IPv4 protocol number for GRE (RFC 2784).
 const PROTO_GRE: u8 = 47;
@@ -573,6 +573,7 @@ pub fn global_hook(
         "mpls" => Some(global_mpls(rt, sess, &toks[1..], negate)),
         "segment-routing" => Some(global_segment_routing(rt, sess, &toks[1..], negate)),
         "vxlan" => Some(global_vxlan(rt, sess, &toks[1..], negate)),
+        "l2vpn" => Some(global_l2vpn(rt, sess, &toks[1..], negate)),
         "vrf" => {
             // Bare `vrf <name>` is the MPLS L3VPN VRF context (module
             // save form). Phase 1 owns the longer forms (`vrf
@@ -1210,9 +1211,118 @@ fn global_srv6(rt: &mut Router, _sess: &mut Session, args: &[&str], negate: bool
     }
 }
 
-/// `vxlan ...` at global level (the module save forms; the EOS
-/// `interface Vxlan1` / Cisco `interface nve1` submode forms live in
-/// `vxlan_if_hook`, pending the `Mode::Vxlan` change).
+/// Ensure the VNI bound to `vlan` exists and is EVPN-enabled;
+/// returns its VNI id. The EVPN instance context is keyed by local
+/// VLAN (EOS `vlan <v>` under router bgp, IOS-XE instance number =
+/// local VLAN in this engine's vlan-based service).
+fn evpn_instance_vni(rt: &mut Router, vlan: u16) -> Option<u32> {
+    let vni = rt.vxlan.vni_for_vlan(vlan)?;
+    crate::cli::enable_feature_quiet(rt, "evpn");
+    if let Some(v) = rt.vxlan.vnis.get_mut(&vni) {
+        v.evpn_enabled = true;
+    }
+    Some(vni)
+}
+
+/// `l2vpn evpn instance <vlan> vlan-based` (IOS-XE global).
+fn global_l2vpn(rt: &mut Router, sess: &mut Session, args: &[&str], negate: bool) -> Vec<String> {
+    if args.len() == 4 && args[0] == "evpn" && args[1] == "instance" && args[3] == "vlan-based" {
+        let vlan = match parse_u16(args[2]) {
+            Some(v) if (1..=4094).contains(&v) => v,
+            _ => return crate::cli::invalid(rt),
+        };
+        if negate {
+            if let Some(vni) = rt.vxlan.vni_for_vlan(vlan) {
+                if let Some(v) = rt.vxlan.vnis.get_mut(&vni) {
+                    v.evpn_enabled = false;
+                }
+            }
+            crate::cli::mark_dirty(rt);
+            return Vec::new();
+        }
+        if evpn_instance_vni(rt, vlan).is_none() {
+            return err_line("no VNI bound to that VLAN yet (configure member vni first)");
+        }
+        sess.mode = Mode::EvpnInstance(vlan, false);
+        crate::cli::mark_dirty(rt);
+        return Vec::new();
+    }
+    crate::cli::invalid(rt)
+}
+
+/// One command inside an EVPN instance context (both flavours):
+/// `encapsulation vxlan`, `rd auto|<rd>`,
+/// `route-target both|import|export auto|<rt>`.
+fn evpn_instance_cmd(rt: &mut Router, vlan: u16, toks: &[&str], negate: bool) -> Vec<String> {
+    let Some(vni_id) = evpn_instance_vni(rt, vlan) else {
+        return err_line("no VNI bound to that VLAN yet");
+    };
+    match toks {
+        ["encapsulation", "vxlan"] => {
+            crate::cli::mark_dirty(rt);
+            Vec::new()
+        }
+        ["encapsulation", _] => err_line("only encapsulation vxlan is implemented"),
+        ["rd", "auto"] => {
+            if let Some(v) = rt.vxlan.vnis.get_mut(&vni_id) {
+                if negate { v.rd_auto = false; } else { v.rd_auto = true; v.rd = None; }
+            }
+            crate::cli::mark_dirty(rt);
+            Vec::new()
+        }
+        ["rd", text] => {
+            let rd = match RouteDistinguisher::parse(text) {
+                Some(r) => r,
+                None => return crate::cli::invalid(rt),
+            };
+            if let Some(v) = rt.vxlan.vnis.get_mut(&vni_id) {
+                if negate { v.rd = None; } else { v.rd = Some(rd); v.rd_auto = false; }
+            }
+            crate::cli::mark_dirty(rt);
+            Vec::new()
+        }
+        ["route-target", dir, "auto"] if matches!(*dir, "both" | "import" | "export") => {
+            if let Some(v) = rt.vxlan.vnis.get_mut(&vni_id) {
+                if negate {
+                    v.rt_auto = false;
+                } else {
+                    v.rt_auto = true;
+                    v.rt_import.clear();
+                    v.rt_export.clear();
+                }
+            }
+            crate::cli::mark_dirty(rt);
+            Vec::new()
+        }
+        ["route-target", dir, text] if matches!(*dir, "both" | "import" | "export") => {
+            let comm = match ExtendedCommunity::parse_route_target(text) {
+                Some(c) => c,
+                None => return crate::cli::invalid(rt),
+            };
+            if let Some(v) = rt.vxlan.vnis.get_mut(&vni_id) {
+                v.rt_auto = false;
+                let apply = |list: &mut Vec<ExtendedCommunity>| {
+                    if negate {
+                        list.retain(|c| *c != comm);
+                    } else if !list.contains(&comm) {
+                        list.push(comm);
+                    }
+                };
+                match *dir {
+                    "both" => { apply(&mut v.rt_import); apply(&mut v.rt_export); }
+                    "import" => apply(&mut v.rt_import),
+                    _ => apply(&mut v.rt_export),
+                }
+            }
+            crate::cli::mark_dirty(rt);
+            Vec::new()
+        }
+        _ => crate::cli::invalid(rt),
+    }
+}
+
+/// `vxlan ...` at global level (module save forms; EOS Vxlan1 /
+/// IOS-XE nve1 submode forms live in `vxlan_if_hook`).
 fn global_vxlan(rt: &mut Router, _sess: &mut Session, args: &[&str], negate: bool) -> Vec<String> {
     if args.is_empty() {
         return crate::cli::incomplete(rt);
@@ -1225,6 +1335,7 @@ fn global_vxlan(rt: &mut Router, _sess: &mut Session, args: &[&str], negate: boo
             }
             if negate {
                 rt.vxlan.source_ip = None;
+                rt.vxlan.source_interface = None;
                 crate::cli::mark_dirty(rt);
                 return Vec::new();
             }
@@ -1234,6 +1345,11 @@ fn global_vxlan(rt: &mut Router, _sess: &mut Session, args: &[&str], negate: boo
             };
             crate::cli::enable_feature_quiet(rt, "vxlan");
             rt.vxlan.set_source(ip);
+            rt.vxlan.source_interface = if crate::parse_ip(args[1]).is_some() {
+                None
+            } else {
+                Some(args[1].to_string())
+            };
             crate::cli::mark_dirty(rt);
             Vec::new()
         }
@@ -1260,6 +1376,41 @@ fn global_vxlan(rt: &mut Router, _sess: &mut Session, args: &[&str], negate: boo
                 Some(n) => n,
                 None => return crate::cli::invalid(rt),
             };
+            // `vxlan vni <n> flood evpn|vtep <ip>` (save + EOS form).
+            if args.len() >= 3 && args[2] == "flood" {
+                crate::cli::enable_feature_quiet(rt, "vxlan");
+                if args.len() == 4 && args[3] == "evpn" {
+                    crate::cli::enable_feature_quiet(rt, "evpn");
+                    match rt.vxlan.vnis.get_mut(&id) {
+                        Some(v) => {
+                            v.flood_mode = if negate { FloodMode::Static } else { FloodMode::Evpn };
+                            if !negate { v.evpn_enabled = true; }
+                            crate::cli::mark_dirty(rt);
+                            return Vec::new();
+                        }
+                        None => return crate::cli::invalid(rt),
+                    }
+                }
+                if args.len() == 5 && args[3] == "vtep" {
+                    let ip = match crate::parse_ip(args[4]) {
+                        Some(ip) => ip,
+                        None => return crate::cli::invalid(rt),
+                    };
+                    match rt.vxlan.vnis.get_mut(&id) {
+                        Some(v) => {
+                            if negate {
+                                v.static_flood_vteps.retain(|x| *x != ip);
+                            } else if !v.static_flood_vteps.contains(&ip) {
+                                v.static_flood_vteps.push(ip);
+                            }
+                            crate::cli::mark_dirty(rt);
+                            return Vec::new();
+                        }
+                        None => return crate::cli::invalid(rt),
+                    }
+                }
+                return crate::cli::invalid(rt);
+            }
             if negate {
                 rt.vxlan.vnis.remove(&id);
                 crate::cli::mark_dirty(rt);
@@ -1267,6 +1418,7 @@ fn global_vxlan(rt: &mut Router, _sess: &mut Session, args: &[&str], negate: boo
             }
             let mut vlan = None;
             let mut vrf = "default";
+            let mut ingress_replication = true;
             let mut i = 2;
             while i < args.len() {
                 match args[i] {
@@ -1284,13 +1436,69 @@ fn global_vxlan(rt: &mut Router, _sess: &mut Session, args: &[&str], negate: boo
                         };
                         i += 2;
                     }
+                    "no-ingress-replication" => {
+                        ingress_replication = false;
+                        i += 1;
+                    }
                     _ => return crate::cli::invalid(rt),
                 }
             }
             crate::cli::enable_feature_quiet(rt, "vxlan");
             rt.vxlan.add_vni(id, vlan, vrf, None, None);
+            if let Some(v) = rt.vxlan.vnis.get_mut(&id) {
+                v.ingress_replication = ingress_replication;
+            }
             crate::cli::mark_dirty(rt);
             Vec::new()
+        }
+        "flood" => {
+            // `vxlan flood vtep <ip>` switch-wide static list (save form).
+            if args.len() == 3 && args[1] == "vtep" {
+                let ip = match crate::parse_ip(args[2]) {
+                    Some(ip) => ip,
+                    None => return crate::cli::invalid(rt),
+                };
+                crate::cli::enable_feature_quiet(rt, "vxlan");
+                if negate {
+                    rt.vxlan.remove_static_flood(ip);
+                } else {
+                    rt.vxlan.add_static_flood(ip);
+                }
+                crate::cli::mark_dirty(rt);
+                Vec::new()
+            } else {
+                crate::cli::invalid(rt)
+            }
+        }
+        "ingress-replication" => {
+            if args.len() == 3 && args[1] == "protocol" && matches!(args[2], "static" | "bgp") {
+                rt.vxlan.ingress_replication_bgp = args[2] == "bgp" && !negate;
+                crate::cli::mark_dirty(rt);
+                Vec::new()
+            } else {
+                crate::cli::invalid(rt)
+            }
+        }
+        "evpn-instance" => {
+            // Save form: `vxlan evpn-instance vlan <v> vni <n>` then
+            // rd/route-target lines, then `exit`. Enters the EVPN
+            // instance mode so the following lines land there.
+            if args.len() == 5 && args[1] == "vlan" && args[3] == "vni" {
+                let (vlan, id) = match (parse_u16(args[2]), parse_u32(args[4])) {
+                    (Some(v), Some(n)) => (v, n),
+                    _ => return crate::cli::invalid(rt),
+                };
+                crate::cli::enable_feature_quiet(rt, "vxlan");
+                rt.vxlan.add_vni(id, Some(vlan), "default", None, None);
+                if evpn_instance_vni(rt, vlan).is_none() {
+                    return crate::cli::invalid(rt);
+                }
+                _sess.mode = Mode::EvpnInstance(vlan, false);
+                crate::cli::mark_dirty(rt);
+                Vec::new()
+            } else {
+                crate::cli::invalid(rt)
+            }
         }
         "vlan" => {
             // EOS flattened form: `vxlan vlan <v> vni <n>`.
@@ -1709,6 +1917,31 @@ pub fn bgp_hook(
         "rd" => Some(bgp_rd(rt, sess, &toks[1..], negate)),
         "route-target" => Some(bgp_route_target(rt, sess, &toks[1..], negate)),
         "neighbor" => bgp_neighbor_bgp_mode(rt, &toks[1..], negate),
+        "vlan" => {
+            // EOS EVPN instance: `vlan <local-vlan>` under router bgp.
+            if rt.flavour != crate::flavour::Flavour::Eos || toks.len() != 2 {
+                return Some(crate::cli::invalid(rt));
+            }
+            let vlan = match parse_u16(toks[1]) {
+                Some(v) if (1..=4094).contains(&v) => v,
+                _ => return Some(crate::cli::invalid(rt)),
+            };
+            if negate {
+                if let Some(vni) = rt.vxlan.vni_for_vlan(vlan) {
+                    if let Some(v) = rt.vxlan.vnis.get_mut(&vni) {
+                        v.evpn_enabled = false;
+                    }
+                }
+                crate::cli::mark_dirty(rt);
+                return Some(Vec::new());
+            }
+            if evpn_instance_vni(rt, vlan).is_none() {
+                return Some(err_line("no VNI bound to that VLAN yet (configure vxlan vlan <v> vni <n> first)"));
+            }
+            sess.mode = Mode::EvpnInstance(vlan, true);
+            crate::cli::mark_dirty(rt);
+            Some(Vec::new())
+        }
         _ => None,
     }
 }
@@ -2268,12 +2501,19 @@ fn bgp_af_neighbor(
             }
         }
         "send-community" => {
-            // NOT IMPLEMENTED with a backing field: `MpPeer` has no
-            // per-peer send-community storage (see the coordinator
-            // report for the change request). Rejected honestly
-            // instead of accepted-and-dropped.
-            let _ = (ip, af);
-            err_line("neighbor send-community is not implemented: MpPeer has no per-peer send-community state (communities are carried on paths, but advertisement filtering is not modelled)")
+            if args.len() != 2 {
+                return crate::cli::invalid(rt);
+            }
+            match ensure_mp_peer(rt, ip, af) {
+                Ok(()) => {
+                    if let Some(peer) = rt.mpbgp.peers.get_mut(&ip) {
+                        peer.send_community = !negate;
+                    }
+                    crate::cli::mark_dirty(rt);
+                    Vec::new()
+                }
+                Err(e) => err_line(&e),
+            }
         }
         "add-path" => {
             // `neighbor <ip> add-path [send|receive] [all]` — the
@@ -2415,6 +2655,23 @@ pub fn mode_hook(
                 }
                 _ => None,
             }
+        }
+        Mode::Vxlan(_) => vxlan_if_hook(rt, io, sess, toks, negate),
+        Mode::EvpnInstance(vlan, to_bgp) => {
+            // Exit parent: router-bgp for EOS `vlan` under
+            // `router bgp`; global for IOS-XE instance and the
+            // flattened save form.
+            let parent = if to_bgp { Mode::RouterBgp(rt.bgp.local_as) } else { Mode::GlobalConfig };
+            if let Some(out) = crate::cli::config_common(rt, io, sess, toks, parent) {
+                return Some(out);
+            }
+            if toks[0] == "no" {
+                if toks.len() < 2 {
+                    return Some(crate::cli::incomplete(rt));
+                }
+                return Some(evpn_instance_cmd(rt, vlan, &toks[1..], true));
+            }
+            Some(evpn_instance_cmd(rt, vlan, toks, negate))
         }
         _ => None,
     }
@@ -2888,10 +3145,9 @@ pub fn vxlan_if_hook(
         }
         return vxlan_if_hook(rt, io, sess, &toks[1..], true);
     }
-    let _ifname = match current_vxlan_if(sess) {
-        Some(n) => n,
-        None => return Some(crate::cli::invalid(rt)),
-    };
+    if !matches!(sess.mode, Mode::Vxlan(_)) && current_vxlan_if(sess).is_none() {
+        return Some(crate::cli::invalid(rt));
+    }
     Some(vxlan_if_cmd(rt, sess, toks, negate))
 }
 
@@ -2912,6 +3168,7 @@ fn vxlan_if_cmd(rt: &mut Router, _sess: &mut Session, toks: &[&str], negate: boo
                     }
                     if negate {
                         rt.vxlan.source_ip = None;
+                        rt.vxlan.source_interface = None;
                         crate::cli::mark_dirty(rt);
                         return Vec::new();
                     }
@@ -2921,8 +3178,27 @@ fn vxlan_if_cmd(rt: &mut Router, _sess: &mut Session, toks: &[&str], negate: boo
                     };
                     crate::cli::enable_feature_quiet(rt, "vxlan");
                     rt.vxlan.set_source(ip);
+                    rt.vxlan.source_interface = if crate::parse_ip(toks[2]).is_some() { None } else { Some(toks[2].to_string()) };
                     crate::cli::mark_dirty(rt);
                     Vec::new()
+                }
+                "flood" => {
+                    // EOS `vxlan flood vtep <ip>` static list.
+                    if toks.len() == 4 && toks[2] == "vtep" {
+                        let ip = match crate::parse_ip(toks[3]) {
+                            Some(ip) => ip,
+                            None => return crate::cli::invalid(rt),
+                        };
+                        crate::cli::enable_feature_quiet(rt, "vxlan");
+                        if negate {
+                            rt.vxlan.remove_static_flood(ip);
+                        } else {
+                            rt.vxlan.add_static_flood(ip);
+                        }
+                        crate::cli::mark_dirty(rt);
+                        return Vec::new();
+                    }
+                    crate::cli::invalid(rt)
                 }
                 "udp-port" => {
                     if toks.len() != 3 {
@@ -2955,18 +3231,22 @@ fn vxlan_if_cmd(rt: &mut Router, _sess: &mut Session, toks: &[&str], negate: boo
                     Vec::new()
                 }
                 "vni" => {
-                    // `vxlan vni <n> flood evpn` — flood mode is not
-                    // modelled (head-end replication is used); the
-                    // VNI itself must already exist.
+                    // EOS `vxlan vni <n> flood evpn`.
                     if toks.len() == 5 && toks[3] == "flood" && toks[4] == "evpn" {
                         let id = match parse_u32(toks[2]) {
                             Some(n) => n,
                             None => return crate::cli::invalid(rt),
                         };
-                        if !rt.vxlan.vnis.contains_key(&id) {
-                            return crate::cli::invalid(rt);
+                        crate::cli::enable_feature_quiet(rt, "evpn");
+                        match rt.vxlan.vnis.get_mut(&id) {
+                            Some(v) => {
+                                v.flood_mode = if negate { FloodMode::Static } else { FloodMode::Evpn };
+                                if !negate { v.evpn_enabled = true; }
+                                crate::cli::mark_dirty(rt);
+                                return Vec::new();
+                            }
+                            None => return crate::cli::invalid(rt),
                         }
-                        return err_line("vxlan vni flood evpn is not implemented: flood mode is not modelled (head-end replication is used)");
                     }
                     crate::cli::invalid(rt)
                 }
@@ -2980,6 +3260,7 @@ fn vxlan_if_cmd(rt: &mut Router, _sess: &mut Session, toks: &[&str], negate: boo
             }
             if negate {
                 rt.vxlan.source_ip = None;
+                rt.vxlan.source_interface = None;
                 crate::cli::mark_dirty(rt);
                 return Vec::new();
             }
@@ -2989,6 +3270,7 @@ fn vxlan_if_cmd(rt: &mut Router, _sess: &mut Session, toks: &[&str], negate: boo
             };
             crate::cli::enable_feature_quiet(rt, "vxlan");
             rt.vxlan.set_source(ip);
+            rt.vxlan.source_interface = if crate::parse_ip(toks[1]).is_some() { None } else { Some(toks[1].to_string()) };
             crate::cli::mark_dirty(rt);
             Vec::new()
         }
@@ -2996,6 +3278,7 @@ fn vxlan_if_cmd(rt: &mut Router, _sess: &mut Session, toks: &[&str], negate: boo
             // Cisco NVE: `host-reachability protocol bgp` (EVPN
             // control plane — prerequisite keyword).
             if toks.len() == 3 && toks[1] == "protocol" && toks[2] == "bgp" {
+                crate::cli::enable_feature_quiet(rt, "evpn");
                 crate::cli::mark_dirty(rt);
                 Vec::new()
             } else {
@@ -3017,6 +3300,8 @@ fn vxlan_if_cmd(rt: &mut Router, _sess: &mut Session, toks: &[&str], negate: boo
                 return Vec::new();
             }
             let mut vrf = "default";
+            let mut vlan = None;
+            let mut ingress = false;
             let mut i = 3;
             while i < toks.len() {
                 match toks[i] {
@@ -3027,17 +3312,76 @@ fn vxlan_if_cmd(rt: &mut Router, _sess: &mut Session, toks: &[&str], negate: boo
                         };
                         i += 2;
                     }
+                    "vlan" => {
+                        vlan = match toks.get(i + 1).and_then(|w| parse_u16(w)) {
+                            Some(v) if (1..=4094).contains(&v) => Some(v),
+                            _ => return crate::cli::invalid(rt),
+                        };
+                        i += 2;
+                    }
+                    "ingress-replication" => {
+                        ingress = true;
+                        i += 1;
+                    }
                     "mcast-group" => {
-                        // Multicast underlay is not modelled.
-                        return err_line("member vni mcast-group is not implemented: multicast underlay is not modelled (head-end replication is used)");
+                        return err_line("member vni mcast-group is not implemented: multicast underlay is not implemented (ingress replication is used)");
                     }
                     _ => return crate::cli::invalid(rt),
                 }
             }
             crate::cli::enable_feature_quiet(rt, "vxlan");
-            rt.vxlan.add_vni(id, None, vrf, None, None);
+            rt.vxlan.add_vni(id, vlan, vrf, None, None);
+            if let Some(v) = rt.vxlan.vnis.get_mut(&id) {
+                if ingress {
+                    v.ingress_replication = true;
+                }
+                // IOS-XE: flood mode follows the switch-wide
+                // ingress-replication protocol.
+                if rt.vxlan.ingress_replication_bgp {
+                    v.flood_mode = FloodMode::Evpn;
+                    v.evpn_enabled = true;
+                }
+            }
             crate::cli::mark_dirty(rt);
             Vec::new()
+        }
+        "peer-ip" => {
+            // Cisco NVE static peer: `peer-ip <ip>`.
+            if toks.len() != 2 {
+                return crate::cli::invalid(rt);
+            }
+            let ip = match crate::parse_ip(toks[1]) {
+                Some(ip) => ip,
+                None => return crate::cli::invalid(rt),
+            };
+            crate::cli::enable_feature_quiet(rt, "vxlan");
+            if negate {
+                rt.vxlan.remove_static_flood(ip);
+            } else {
+                rt.vxlan.add_static_flood(ip);
+            }
+            crate::cli::mark_dirty(rt);
+            Vec::new()
+        }
+        "ingress-replication" => {
+            // Cisco NVE: `ingress-replication protocol static|bgp`.
+            if toks.len() == 3 && toks[1] == "protocol" && matches!(toks[2], "static" | "bgp") {
+                let bgp_mode = toks[2] == "bgp" && !negate;
+                rt.vxlan.ingress_replication_bgp = bgp_mode;
+                if bgp_mode {
+                    crate::cli::enable_feature_quiet(rt, "evpn");
+                }
+                for v in rt.vxlan.vnis.values_mut() {
+                    v.flood_mode = if bgp_mode { FloodMode::Evpn } else { FloodMode::Static };
+                    if bgp_mode {
+                        v.evpn_enabled = true;
+                    }
+                }
+                crate::cli::mark_dirty(rt);
+                Vec::new()
+            } else {
+                crate::cli::invalid(rt)
+            }
         }
         _ => crate::cli::invalid(rt),
     }
@@ -3063,6 +3407,17 @@ pub fn show_hook(rt: &Router, toks: &[&str]) -> Option<Vec<String>> {
         "nve" => {
             if toks.len() >= 2 && toks[1] == "peers" {
                 Some(show_nve_peers(rt))
+            } else if toks.len() >= 2 && toks[1] == "vni" {
+                Some(show_vxlan(rt, &["vni"]))
+            } else if toks.len() == 1 {
+                Some(show_vxlan(rt, &[]))
+            } else {
+                None
+            }
+        }
+        "mac" => {
+            if toks.len() >= 2 && toks[1] == "address-table" {
+                Some(show_mac_table(rt))
             } else {
                 None
             }
@@ -3122,11 +3477,26 @@ fn show_bgp(rt: &Router, args: &[&str]) -> Vec<String> {
 /// `show bgp <af>` detail (or `summary`).
 fn show_mpbgp_af(rt: &Router, af: AddressFamily, args: &[&str]) -> Vec<String> {
     let summary = args.contains(&"summary");
-    if !args
-        .iter()
-        .all(|a| *a == "unicast" || *a == "all" || *a == "summary")
-    {
-        return vec!["% Invalid input".to_string()];
+    // EVPN route-type filter: `route-type mac-ip|imet|ip-prefix`
+    // (EOS) / plain `mac-ip|imet` accepted too.
+    let mut route_type: Option<u8> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "unicast" | "all" | "summary" => i += 1,
+            "route-type" => {
+                route_type = match args.get(i + 1).copied() {
+                    Some("mac-ip") => Some(2),
+                    Some("imet") | Some("inclusive-multicast") => Some(3),
+                    Some("ip-prefix") => Some(5),
+                    _ => return vec!["% Invalid input".to_string()],
+                };
+                i += 2;
+            }
+            "mac-ip" => { route_type = Some(2); i += 1; }
+            "imet" => { route_type = Some(3); i += 1; }
+            _ => return vec!["% Invalid input".to_string()],
+        }
     }
     let mut out = Vec::new();
     out.push(format!(
@@ -3139,10 +3509,14 @@ fn show_mpbgp_af(rt: &Router, af: AddressFamily, args: &[&str]) -> Vec<String> {
             continue;
         }
         let paths = peer.paths.iter().filter(|((f, _), _)| *f == af).count();
+        let state = rt.bgp.neighbours.get(&peer.ip)
+            .map(|n| format!("{:?}", n.state))
+            .unwrap_or_else(|| "-".to_string());
         out.push(format!(
-            " neighbor {} remote-as {} rr-client {} add-path {} paths {}",
+            " neighbor {} remote-as {} state {} rr-client {} add-path {} paths {}",
             crate::format_ip(peer.ip),
             peer.remote_as,
+            state,
             peer.rr_client,
             peer.add_path.contains(&af),
             paths
@@ -3153,11 +3527,35 @@ fn show_mpbgp_af(rt: &Router, af: AddressFamily, args: &[&str]) -> Vec<String> {
         out.push(format!(" best paths {} (family {})", n, af_name(af)));
         return out;
     }
-    for ((f, nlri), path) in rt.mpbgp.best.iter() {
-        if *f != af {
-            continue;
+    let mut best: Vec<(&Vec<u8>, &MpPath)> = rt.mpbgp.best.iter()
+        .filter(|((f, _), _)| *f == af)
+        .map(|((_, nlri), path)| (nlri, path))
+        .collect();
+    best.sort_by(|a, b| a.0.cmp(b.0));
+    for (nlri, path) in best {
+        if let Some(want) = route_type {
+            if nlri.first().copied() != Some(want) {
+                continue;
+            }
         }
         out.push(format!(" {}", mp_path_line(rt, af, nlri, path)));
+    }
+    if af == AddressFamily::evpn() {
+        // Locally originated routes (Adj-RIB-Out desired set).
+        for route in crate::evpn::desired_originated(rt) {
+            if let Some(want) = route_type {
+                if route.nlri.route_type() != want {
+                    continue;
+                }
+            }
+            let rts: Vec<String> = route.ext_communities.iter().map(|c| c.render()).collect();
+            out.push(format!(
+                " *>i{} next-hop {} rt [{}] local originated",
+                crate::evpn::render_nlri(&route.nlri),
+                crate::format_ip(route.next_hop),
+                rts.join(" ")
+            ));
+        }
     }
     if af == AddressFamily::flowspec() {
         for rule in &rt.mpbgp.flowspec_rules {
@@ -3201,9 +3599,11 @@ fn mp_path_line(_rt: &Router, af: AddressFamily, nlri: &[u8], path: &MpPath) -> 
     }
     if af == AddressFamily::evpn() {
         if let Some(n) = crate::mpbgp::EvpnNlri::decode(nlri) {
+            let rts: Vec<String> = path.ext_communities.iter().map(|c| c.render()).collect();
+            let pmsi = path.pmsi.as_ref().map(|p| format!(" pmsi type {} label {} tunnel {}", p.tunnel_type, p.label, p.tunnel_ipv4().map(crate::format_ip).unwrap_or_else(|| "-".to_string()))).unwrap_or_default();
             return format!(
-                "evpn {:?} next-hop {} local-pref {}",
-                n, nh, path.local_pref
+                "*> {} next-hop {} rt [{}]{} as-path {:?} local-pref {}",
+                crate::evpn::render_nlri(&n), nh, rts.join(" "), pmsi, path.as_path, path.local_pref
             );
         }
     }
@@ -3435,69 +3835,106 @@ fn show_l2vpn(rt: &Router, which: &str) -> Vec<String> {
     out
 }
 
-/// `show vxlan [vni|address-table]`.
+/// MAC address table (both flavours): local port vs remote VTEP,
+/// static/flood-and-learn vs EVPN source.
+fn show_mac_table(rt: &Router) -> Vec<String> {
+    let mut out = vec![
+        format!("MAC address table: {} entries", rt.vxlan.mac_table.len()),
+        " Vlan/VNI  MAC Address       Type        Ports/VTEP          IP".to_string(),
+    ];
+    let mut entries: Vec<_> = rt.vxlan.mac_table.iter().collect();
+    entries.sort_by_key(|((d, mac), _)| (format!("{:?}", d), *mac));
+    for ((domain, mac), e) in entries {
+        let dom = match domain {
+            crate::vxlan::MacDomain::Vlan(v) => format!("vlan {}", v),
+            crate::vxlan::MacDomain::Vni(v) => format!("vni {}", v),
+        };
+        let (typ, where_) = match e.location {
+            crate::vxlan::MacLocation::Local(p) => (
+                "dynamic".to_string(),
+                rt.interface(p).map(|i| i.name.clone()).unwrap_or_else(|| format!("port {}", p)),
+            ),
+            crate::vxlan::MacLocation::Remote(vtep) => (
+                if e.from_evpn { "evpn".to_string() } else { "vxlan".to_string() },
+                format!("vtep {}", crate::format_ip(vtep)),
+            ),
+        };
+        out.push(format!(
+            " {:<10} {:<18} {:<11} {:<20} {}",
+            dom,
+            fmt_mac(mac),
+            typ,
+            where_,
+            e.ip.map(crate::format_ip).unwrap_or_else(|| "-".to_string())
+        ));
+    }
+    out
+}
+
+/// `show vxlan [vni|vtep|address-table|interface]` (EOS) /
+/// `show nve [vni|peers]` (IOS-XE, mapped here).
 fn show_vxlan(rt: &Router, args: &[&str]) -> Vec<String> {
     if args.is_empty() {
         let mut out = rt.vxlan.show_lines();
-        for vtep in rt.vxlan.vteps.values() {
-            out.push(format!(
-                " vtep {:x} vnis {:?} macs {}",
-                vtep.ip,
-                vtep.vnis,
-                vtep.macs.values().map(|v| v.len()).sum::<usize>()
-            ));
-        }
+        out.extend(show_nve_peers(rt));
         return out;
     }
     match args[0] {
         "vni" => {
             let mut out = vec![format!("VNIs: {}", rt.vxlan.vnis.len())];
-            for vni in rt.vxlan.vnis.values() {
-                let gw = vni.gateway_ip.map(|g| format!("{g:x}"));
-                let mac = vni.gateway_mac.map(|m| fmt_mac(&m));
+            let mut vnis: Vec<_> = rt.vxlan.vnis.values().collect();
+            vnis.sort_by_key(|v| v.id);
+            for vni in vnis {
+                let flood: Vec<String> = rt.vxlan.flood_list(vni.id).iter().map(|ip| crate::format_ip(*ip)).collect();
                 out.push(format!(
-                    " vni {} vlan {:?} vrf {} anycast-gateway {:?} anycast-mac {:?}",
-                    vni.id, vni.vlan, vni.vrf, gw, mac
+                    " vni {} vlan {} vrf {} flood {} [{}] encap {} decap {} bum {} mtu-drops {}",
+                    vni.id,
+                    vni.vlan.map(|v| v.to_string()).unwrap_or_else(|| "-".to_string()),
+                    vni.vrf,
+                    crate::bridge::flood_mode_name(vni.flood_mode),
+                    flood.join(" "),
+                    vni.counters.encap_packets,
+                    vni.counters.decap_packets,
+                    vni.counters.bum_replicated,
+                    vni.counters.mtu_drops,
                 ));
             }
             out
         }
-        "address-table" => {
-            let mut out = vec![format!(
-                "VXLAN MAC table: {} entries",
-                rt.vxlan.mac_table.len()
-            )];
-            for ((vni, mac), (vtep, from_evpn)) in &rt.vxlan.mac_table {
-                let vtep_hex = format!("{vtep:x}");
-                out.push(format!(
-                    " vni {} mac {} vtep {} from-evpn {}",
-                    vni,
-                    fmt_mac(mac),
-                    vtep_hex,
-                    from_evpn
-                ));
-            }
-            out
-        }
+        "address-table" => show_mac_table(rt),
+        "vtep" | "peers" => show_nve_peers(rt),
         "interface" => {
-            // `show vxlan interface`: the VTEP source interface.
             vec![format!(
-                "VXLAN source {}",
-                rt.vxlan
-                    .source_ip
-                    .map(crate::format_ip)
-                    .unwrap_or_else(|| "-".to_string())
+                "VXLAN source {} ({})",
+                rt.vxlan.source_ip.map(crate::format_ip).unwrap_or_else(|| "-".to_string()),
+                rt.vxlan.source_interface.clone().unwrap_or_else(|| "-".to_string())
             )]
         }
         _ => vec!["% Invalid input".to_string()],
     }
 }
 
-/// `show nve peers` (Cisco): remote VTEPs.
+/// `show nve peers` / `show vxlan vtep`: remote VTEPs with the
+/// source of each flood-list membership (static vs EVPN).
 fn show_nve_peers(rt: &Router) -> Vec<String> {
-    let mut out = vec![format!("NVE peers: {}", rt.vxlan.vteps.len())];
-    for vtep in rt.vxlan.vteps.values() {
-        out.push(format!(" peer {:x} vnis {:?}", vtep.ip, vtep.vnis));
+    let mut out = vec![format!("VTEP peers: {}", rt.vxlan.vteps.len())];
+    let mut vteps: Vec<_> = rt.vxlan.vteps.values().collect();
+    vteps.sort_by_key(|v| v.ip);
+    for vtep in vteps {
+        out.push(format!(
+            " peer {} vnis {:?} static {:?} evpn {:?} macs {}",
+            crate::format_ip(vtep.ip as u32),
+            vtep.vnis,
+            vtep.static_vnis,
+            vtep.evpn_vnis,
+            vtep.macs.values().map(|v| v.len()).sum::<usize>()
+        ));
+    }
+    // Switch-wide static list even before any VTEP record exists.
+    for ip in &rt.vxlan.static_flood_vteps {
+        if !rt.vxlan.vteps.contains_key(&(*ip as u128)) {
+            out.push(format!(" peer {} static (configured)", crate::format_ip(*ip)));
+        }
     }
     out
 }
@@ -3655,8 +4092,25 @@ pub fn show_ipv6_hook(_rt: &Router, _toks: &[&str]) -> Option<Vec<String>> {
 /// Return `Some((title, entries))` for an owned mode, else `None`.
 /// This area owns no new modes yet (`Mode::Tunnel` / `Mode::Vxlan`
 /// are pending — see the report), so this is `None`.
-pub fn mode_help(_mode: &Mode) -> Option<(&'static str, Vec<crate::cli::HelpEntry>)> {
-    None
+pub fn mode_help(mode: &Mode) -> Option<(&'static str, Vec<crate::cli::HelpEntry>)> {
+    match mode {
+        Mode::Vxlan(_) => Some(("VXLAN interface commands", vec![
+            ("vxlan source-interface Loopback0", "VTEP source (EOS)"),
+            ("vxlan vlan <vlan> vni <vni>", "map VLAN to VNI (EOS)"),
+            ("vxlan flood vtep <ip>", "static flood list (EOS)"),
+            ("vxlan vni <vni> flood evpn", "EVPN flood list (EOS)"),
+            ("source-interface Loopback0", "VTEP source (IOS-XE)"),
+            ("member vni <vni> vlan <vlan> ingress-replication", "bind VNI (IOS-XE)"),
+            ("peer-ip <ip>", "static peer (IOS-XE)"),
+            ("ingress-replication protocol static|bgp", "flood protocol (IOS-XE)"),
+        ])),
+        Mode::EvpnInstance(..) => Some(("EVPN instance commands", vec![
+            ("rd auto", "auto route distinguisher"),
+            ("route-target both auto", "auto route target"),
+            ("encapsulation vxlan", "VXLAN encapsulation (IOS-XE)"),
+        ])),
+        _ => None,
+    }
 }
 
 /// Append this area's `save_lines` sections to the running-config.
@@ -3904,8 +4358,10 @@ pub fn tick_hook(rt: &mut Router, io: &Io, now: Instant) {
     send_ldp_hellos(rt, io, now);
     // Drain RIB updates (v4 + v6) from every module.
     drain_routes(rt);
-    // Originated EVPN NLRI become local paths in the MP-BGP EVPN RIB.
-    install_originated_evpn(rt);
+    // Legacy originated queue is drained and discarded: real
+    // origination is the desired set advertised by BGP flush_evpn
+    // and shown as local originated. Never insert fake best paths.
+    let _ = rt.vxlan.take_originated();
 }
 
 /// Send LDP link Hellos (UDP 646 to 224.0.0.2) when due.
@@ -3989,48 +4445,6 @@ fn drain_routes(rt: &mut Router) {
     }
     for u in rt.tunnel.route_updates() {
         install_v4(rt, u);
-    }
-}
-
-/// Install VXLAN-originated EVPN NLRI as local paths in the MP-BGP
-/// EVPN RIB, so `show bgp l2vpn evpn` shows routes this router
-/// originates. (A later `recompute_best` for the same NLRI from a
-/// peer replaces the local entry — see the report.)
-fn install_originated_evpn(rt: &mut Router) {
-    let originated = rt.vxlan.take_originated();
-    if originated.is_empty() {
-        return;
-    }
-    let source = rt.vxlan.source_ip.map(|ip| ip as u128).unwrap_or(0);
-    let router_id = rt.mpbgp.router_id.unwrap_or(0);
-    for nlri in originated {
-        let (rd, labels) = match &nlri {
-            crate::mpbgp::EvpnNlri::MacIp { rd, label1, .. } => (*rd, vec![*label1]),
-            crate::mpbgp::EvpnNlri::IpPrefix { rd, label, .. } => (*rd, vec![*label]),
-        };
-        let path = MpPath {
-            nlri: nlri.encode(),
-            af: AddressFamily::evpn(),
-            rd: Some(rd),
-            next_hop: source,
-            next_hop_v6: false,
-            local_pref: 100,
-            as_path_len: 0,
-            med: 0,
-            origin: 0,
-            external: false,
-            peer_id: router_id,
-            peer_ip: router_id,
-            communities: Vec::new(),
-            ext_communities: Vec::new(),
-            large_communities: Vec::new(),
-            path_id: None,
-            labels,
-            stale: false,
-        };
-        rt.mpbgp
-            .best
-            .insert((AddressFamily::evpn(), path.nlri.clone()), path);
     }
 }
 
@@ -4295,22 +4709,17 @@ fn handle_ldp_pdu(rt: &mut Router, pdu: &[u8]) -> bool {
     true
 }
 
-/// Handle one VXLAN UDP/4789 packet: decapsulate and re-inject the
-/// inner Ethernet frame into the real dataplane.
+/// Handle one VXLAN UDP/4789 packet: bridge decap (VNI->VLAN,
+/// MAC learning, split horizon, local egress).
 fn handle_vxlan(
     rt: &mut Router,
     io: &Io,
     port: usize,
-    _ip: &Ipv4Packet<'_>,
+    ip: &Ipv4Packet<'_>,
     payload: &[u8],
 ) -> bool {
-    match rt.vxlan.decap(payload) {
-        Some((_vni, inner)) => {
-            crate::dataplane::handle_frame(rt, io, port, &inner);
-            true
-        }
-        None => true, // bad header / unknown VNI: consume (drop)
-    }
+    crate::bridge::on_vxlan_packet(rt, io, port, ip.src, ip.dst, payload);
+    true
 }
 
 /// Handle one GRE packet (proto 47).
@@ -4617,9 +5026,26 @@ pub fn sync_feature_hook(rt: &mut Router, id: &str, enabled: bool) {
         "rsvp-te" => rt.mpls.rsvp_lsps.clear(),
         "sr-mpls" => rt.sr = crate::sr::SrState::default(),
         "srv6" => rt.srv6 = crate::srv6::Srv6State::default(),
+        "l2-bridging" => {
+            for iface in rt.interfaces.iter_mut() {
+                iface.access_vlan = None;
+            }
+            rt.vxlan.mac_table.retain(|(d, _), _| matches!(d, crate::vxlan::MacDomain::Vni(_)));
+        }
         "vxlan" => rt.vxlan = crate::vxlan::VxlanState::default(),
         "evpn" => {
-            rt.vxlan.mac_table.clear();
+            // Keep local bridge MACs; drop EVPN-installed state.
+            rt.vxlan.mac_table.retain(|_, e| !e.from_evpn);
+            for vtep in rt.vxlan.vteps.values_mut() {
+                vtep.evpn_vnis.clear();
+            }
+            for v in rt.vxlan.vnis.values_mut() {
+                v.evpn_enabled = false;
+                if v.flood_mode == FloodMode::Evpn {
+                    v.flood_mode = FloodMode::Static;
+                }
+            }
+            rt.vxlan.ingress_replication_bgp = false;
             rt.vxlan.originated.clear();
             for peer in rt.mpbgp.peers.values_mut() {
                 peer.families.retain(|f| *f != AddressFamily::evpn());
@@ -5208,7 +5634,7 @@ mod tests {
     }
 
     #[test]
-    fn tunnel_interface_cli_enters_tunnel_mode_vxlan_still_invalid() {
+    fn tunnel_and_vxlan_interface_modes() {
         for flavour in [Flavour::Eos, Flavour::Iosxe] {
             let (mut rt, io) = config_rt(flavour);
             run_ok(&mut rt, &io, "interface Tunnel0");
@@ -5222,9 +5648,15 @@ mod tests {
             run_ok(&mut rt, &io, "exit");
         }
         let (mut rt, io) = config_rt(Flavour::Eos);
-        run_err(&mut rt, &io, "interface Vxlan1");
-        let (mut rt, io) = config_rt(Flavour::Iosxe);
+        run_ok(&mut rt, &io, "interface Vxlan1");
+        assert_eq!(rt.session.mode, crate::cli::Mode::Vxlan(1));
+        run_ok(&mut rt, &io, "exit");
         run_err(&mut rt, &io, "interface nve1");
+        let (mut rt, io) = config_rt(Flavour::Iosxe);
+        run_ok(&mut rt, &io, "interface nve1");
+        assert_eq!(rt.session.mode, crate::cli::Mode::Vxlan(1));
+        run_ok(&mut rt, &io, "exit");
+        run_err(&mut rt, &io, "interface Vxlan1");
     }
 
     /// VXLAN interface config through `vxlan_if_hook` directly (no
@@ -5259,8 +5691,7 @@ mod tests {
         )
         .expect("vxlan_if_hook claims the line");
         assert!(out.iter().all(|l| !l.starts_with('%')), "{out:?}");
-        // `vxlan vni <n> flood evpn` is honestly NOT IMPLEMENTED
-        // (flood mode is not modelled; head-end replication is used).
+        // `vxlan vni <n> flood evpn` selects EVPN flood mode.
         let out = vxlan_if_hook(
             &mut rt,
             &io,
@@ -5269,7 +5700,8 @@ mod tests {
             false,
         )
         .expect("vxlan_if_hook claims the line");
-        assert!(out.iter().any(|l| l.contains("not implemented")), "{out:?}");
+        assert!(out.iter().all(|l| !l.starts_with('%')), "{out:?}");
+        assert_eq!(rt.vxlan.vnis[&10000].flood_mode, FloodMode::Evpn);
         assert_eq!(rt.vxlan.source_ip, Some(ip("10.0.0.1")));
         assert_eq!(rt.vxlan.vnis.get(&10000).and_then(|v| v.vlan), Some(10));
     }
@@ -5316,10 +5748,10 @@ mod tests {
             // Unknown subcommand -> flavour error string.
             let out = run_err(&mut rt, &io, "address-family vpnv4 unicast bogus");
             assert!(out.iter().any(|l| l.starts_with('%')), "{out:?}");
-            // Inside an MP AF: send-community / default-originate are NI.
+            // Inside an MP AF: send-community works; default-originate NI.
             run_ok(&mut rt, &io, "address-family vpnv4 unicast");
-            let out = run_err(&mut rt, &io, "neighbor 10.0.0.2 send-community");
-            assert!(out.iter().any(|l| l.contains("not implemented")), "{out:?}");
+            run_ok(&mut rt, &io, "neighbor 10.0.0.2 send-community");
+            assert!(rt.mpbgp.peers[&ip("10.0.0.2")].send_community);
             let out = run_err(&mut rt, &io, "neighbor 10.0.0.2 default-originate");
             assert!(out.iter().any(|l| l.contains("not implemented")), "{out:?}");
             let out = run_err(&mut rt, &io, "neighbor 10.0.0.2 frobnicate");
@@ -5564,8 +5996,10 @@ mod tests {
         b.features.enable_with_deps("arp").unwrap();
         run_ok(&mut a, &io_a, "vxlan source-interface 10.0.0.1");
         run_ok(&mut a, &io_a, "vxlan vni 10000 vlan 10 vrf default");
+        run_ok(&mut a, &io_a, "vxlan flood vtep 10.0.0.2");
         run_ok(&mut b, &io_b, "vxlan source-interface 10.0.0.2");
         run_ok(&mut b, &io_b, "vxlan vni 10000 vlan 10 vrf default");
+        run_ok(&mut b, &io_b, "vxlan flood vtep 10.0.0.1");
 
         // Inner frame: ICMP echo request from a host behind A to B's
         // VTEP address. A encapsulates it in a real VXLAN packet.
@@ -5782,6 +6216,8 @@ mod tests {
             next_hop_v6: false,
             local_pref: 100,
             as_path_len: 1,
+            as_path: vec![65000],
+            pmsi: None,
             med: 0,
             origin: 0,
             external: true,
@@ -5815,25 +6251,22 @@ mod tests {
         let out = execute(&mut b, &io_b, "do show bgp vpnv4 unicast");
         assert!(out.iter().any(|l| l.contains("10.1.0.0/24")), "{out:?}");
 
-        // EVPN origination: B originates an RT-2 for a local MAC;
-        // the tick installs it as a local EVPN best path.
-        // (The EVPN RD has no CLI form yet — set via the module API;
-        // see the report.)
-        b.vxlan.set_rd(RouteDistinguisher::as2(65000, 1));
+        // EVPN origination: a local MAC in an EVPN-enabled VNI is
+        // in the desired originated set (advertised by BGP tick;
+        // never inserted as a fake local best path).
+        b.features.enable_with_deps("evpn").unwrap();
+        b.bgp.router_id = Some(ip("10.0.0.2"));
         run_ok(&mut b, &io_b, "vxlan source-interface 10.0.0.2");
-        run_ok(&mut b, &io_b, "vxlan vni 10000 vrf CUST");
+        run_ok(&mut b, &io_b, "vxlan vni 10000 vlan 10 vrf CUST");
+        run_ok(&mut b, &io_b, "vxlan vni 10000 flood evpn");
         let mac = [0x02, 0, 0, 0, 0, 0x10];
-        let nlri = b
-            .vxlan
-            .originate_rt2(10000, mac, Some(ip("10.2.0.1") as u128), 32)
-            .expect("originate RT-2");
+        b.vxlan.learn_local(10, mac, 1, Some(ip("10.2.0.1")), Instant::now());
         crate::phase2_wire::tick_hook(&mut b, &io_b, Instant::now());
-        assert!(b
-            .mpbgp
-            .best
-            .contains_key(&(AddressFamily::evpn(), nlri.encode())));
+        let desired = crate::evpn::desired_originated(&b);
+        assert!(desired.iter().any(|r| r.nlri.route_type() == 2), "{desired:?}");
+        assert!(desired.iter().any(|r| r.nlri.route_type() == 3), "{desired:?}");
         let out = execute(&mut b, &io_b, "do show bgp l2vpn evpn");
-        assert!(out.iter().any(|l| l.contains("evpn")), "{out:?}");
+        assert!(out.iter().any(|l| l.contains("10000")), "{out:?}");
     }
 
     #[test]

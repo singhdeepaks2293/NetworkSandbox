@@ -129,8 +129,9 @@ pub static FEATURES: &[FeatureDef] = &[
     FeatureDef { id: "snmp-trap-ipsla", aliases: &[], category: "Telemetry", description: "SNMP IP SLA traps (CISCO-RTTMON-MIB)", deps: &["snmp"], status: "not-implemented", flavours: IOSXE_ONLY },
     FeatureDef { id: "sr-mpls", aliases: &[], category: "MPLS", description: "Segment Routing MPLS (RFC 8660)", deps: &["mpls"], status: "implemented", flavours: BOTH },
     FeatureDef { id: "srv6", aliases: &[], category: "MPLS", description: "Segment Routing over IPv6 (RFC 8754/8986)", deps: &["ipv6-routing"], status: "implemented", flavours: BOTH },
-    FeatureDef { id: "vxlan", aliases: &[], category: "MPLS", description: "VXLAN encap/decap, UDP 4789 (RFC 7348)", deps: &["ip-routing"], status: "implemented", flavours: BOTH },
-    FeatureDef { id: "evpn", aliases: &[], category: "MPLS", description: "EVPN routes via MP-BGP (RFC 7432)", deps: &["mp-bgp", "vxlan"], status: "implemented", flavours: BOTH },
+    FeatureDef { id: "l2-bridging", aliases: &[], category: "L2", description: "Access-port VLAN bridging + MAC learning/ageing (IEEE 802.1Q)", deps: &[], status: "implemented", flavours: BOTH },
+    FeatureDef { id: "vxlan", aliases: &[], category: "MPLS", description: "VXLAN L2 overlay encap/decap + ingress replication, UDP 4789 (RFC 7348)", deps: &["ip-routing", "l2-bridging"], status: "implemented", flavours: BOTH },
+    FeatureDef { id: "evpn", aliases: &[], category: "MPLS", description: "EVPN Type 2/3/5 via MP-BGP AFI 25/SAFI 70 (RFC 7432/8365)", deps: &["mp-bgp", "vxlan"], status: "implemented", flavours: BOTH },
     FeatureDef { id: "mpls-ldp", aliases: &[], category: "MPLS", description: "MPLS LDP neighbour/label distribution (RFC 5036)", deps: &["mpls"], status: "implemented", flavours: BOTH },
     FeatureDef { id: "mpls-l3vpn", aliases: &[], category: "MPLS", description: "MPLS L3VPN (vpnv4 + VRF, RFC 4364)", deps: &["mpls", "mp-bgp", "vrf"], status: "implemented", flavours: BOTH },
     FeatureDef { id: "mpls-l2vpn", aliases: &[], category: "MPLS", description: "MPLS L2VPN pseudowire VPWS (RFC 4447)", deps: &["mpls"], status: "implemented", flavours: BOTH },
@@ -143,7 +144,7 @@ pub static FEATURES: &[FeatureDef] = &[
     FeatureDef { id: "msdp", aliases: &[], category: "Multicast", description: "Multicast Source Discovery Protocol (RFC 3618)", deps: &["pim"], status: "implemented", flavours: BOTH },
     FeatureDef { id: "glbp", aliases: &[], category: "Services", description: "Gateway Load Balancing Protocol (Cisco)", deps: &["ip-routing"], status: "implemented", flavours: IOSXE_ONLY },
     FeatureDef { id: "varp", aliases: &[], category: "Services", description: "Virtual ARP / anycast gateway (Arista)", deps: &["ip-routing"], status: "implemented", flavours: EOS_ONLY },
-    FeatureDef { id: "svi", aliases: &[], category: "L2", description: "SVI / IRB interfaces (Vlan / BDI)", deps: &["ip-routing"], status: "implemented", flavours: BOTH },
+    FeatureDef { id: "svi", aliases: &[], category: "L2", description: "SVI / BDI interface configuration (Vlan / BDI); IRB dataplane not implemented", deps: &["ip-routing"], status: "implemented", flavours: BOTH },
     FeatureDef { id: "interface-ranges", aliases: &[], category: "L2", description: "Interface range configuration", deps: &[], status: "implemented", flavours: BOTH },
     FeatureDef { id: "reflexive-acl", aliases: &[], category: "Security", description: "Reflexive access lists (Cisco)", deps: &["acl"], status: "implemented", flavours: IOSXE_ONLY },
     FeatureDef { id: "time-acl", aliases: &[], category: "Security", description: "Time-based access lists", deps: &["acl"], status: "implemented", flavours: BOTH },
@@ -207,7 +208,7 @@ pub static ALL_FEATURE_NAMES: &[&str] = &[
     "snmp-trap-syslog", "snmp-trap-cpu", "snmp-trap-hsrp", "snmp-trap-vrrp",
     "snmp-trap-test", "snmp-trap-msdp", "snmp-trap-isis", "snmp-trap-eigrp",
     "snmp-trap-pim", "snmp-trap-mpls-ldp", "snmp-trap-bfd", "snmp-trap-ipsla",
-    "sr-mpls", "srv6", "vxlan", "evpn", "mpls-ldp", "mpls-l3vpn", "mpls-l2vpn", "rsvp-te", "dmvpn",
+    "sr-mpls", "srv6", "l2-bridging", "vxlan", "evpn", "mpls-ldp", "mpls-l3vpn", "mpls-l2vpn", "rsvp-te", "dmvpn",
     "dhcp-server", "dhcpv6", "ipv6-nd", "igmp", "msdp", "glbp", "varp", "svi", "interface-ranges",
     "reflexive-acl", "time-acl", "zbfw", "copp", "urpf", "ip-source-guard", "mqc", "qos-shaping",
     "wred", "netflow", "sflow", "ntp", "graceful-restart", "maintenance-mode", "archive",
@@ -429,15 +430,15 @@ mod tests {
     fn features_doc_covers_every_registry_id() {
         // FEATURES.md lives at the workspace root (router/FEATURES.md).
         let doc = include_str!("../../../FEATURES.md");
-        assert!(doc.contains("138 features"), "doc header missing");
+        assert!(doc.contains("139 features"), "doc header missing");
         for f in FEATURES {
             assert!(doc.contains(&format!("`{}`", f.id)), "FEATURES.md missing {}", f.id);
         }
     }
 
     #[test]
-    fn registry_has_138_entries_and_no_duplicates() {
-        assert_eq!(FEATURES.len(), 138, "registry has {} entries", FEATURES.len());
+    fn registry_has_139_entries_and_no_duplicates() {
+        assert_eq!(FEATURES.len(), 139, "registry has {} entries", FEATURES.len());
         let mut ids: Vec<&str> = FEATURES.iter().map(|f| f.id).collect();
         ids.sort_unstable();
         ids.dedup();

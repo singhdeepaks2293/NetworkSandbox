@@ -605,6 +605,14 @@ fn save_interface(rt: &Router, iface: &Interface, out: &mut Vec<String>) {
             }
         ));
     }
+    if let Some(vlan) = iface.access_vlan {
+        if rt.flavour == Flavour::Iosxe {
+            out.push(format!("{}switchport mode access", i));
+        }
+        out.push(format!("{}switchport access vlan {}", i, vlan));
+    } else if rt.flavour == Flavour::Iosxe && iface.switchport {
+        out.push(format!("{}switchport mode access", i));
+    }
     match iface.ipv4 {
         Some((ip, len)) => out.push(format!("{}{}", i, ip_address_line(rt, ip, len))),
         None => {
@@ -1058,10 +1066,15 @@ fn save_bgp(rt: &Router, out: &mut Vec<String>) {
         if let Some(src) = n.update_source {
             // Prefer the interface name when the source is an interface IP.
             let src_text = rt
-                .interfaces
+                .loopbacks
                 .iter()
-                .find(|iface| iface.ipv4.map(|(ip, _)| ip) == Some(src))
-                .map(|iface| iface.name.clone())
+                .find(|lb| lb.ipv4.map(|(ip, _)| ip) == Some(src))
+                .map(|lb| format!("Loopback{}", lb.index))
+                .or_else(|| rt
+                    .interfaces
+                    .iter()
+                    .find(|iface| iface.ipv4.map(|(ip, _)| ip) == Some(src))
+                    .map(|iface| iface.name.clone()))
                 .unwrap_or_else(|| format_ip(src));
             out.push(format!(
                 "{}neighbor {} update-source {}",
@@ -1069,6 +1082,12 @@ fn save_bgp(rt: &Router, out: &mut Vec<String>) {
                 format_ip(n.ip),
                 src_text
             ));
+        }
+        if let Some(ttl) = n.ebgp_multihop {
+            out.push(format!("{}neighbor {} ebgp-multihop {}", i, format_ip(n.ip), ttl));
+        }
+        if n.next_hop_self {
+            out.push(format!("{}neighbor {} next-hop-self", i, format_ip(n.ip)));
         }
         if n.shutdown {
             out.push(format!("{}neighbor {} shutdown", i, format_ip(n.ip)));
@@ -1367,6 +1386,69 @@ mod tests {
                 first.join("\n"),
                 second.join("\n")
             );
+        }
+    }
+
+    #[test]
+    fn evpn_lab_config_round_trip_both_flavours() {
+        // Stage-3 lab state (access VLANs, VXLAN, EVPN instance,
+        // multihop neighbour, EVPN AF) survives save -> load.
+        let eos_cmds = [
+            "enable", "configure terminal", "hostname switch1",
+            "interface Loopback0", "no switchport", "ip address 10.0.0.2/32", "no shutdown", "exit",
+            "interface Ethernet1", "no switchport", "ip address 172.16.1.0/31", "no shutdown", "exit",
+            "interface Ethernet2", "switchport", "switchport access vlan 10", "no shutdown", "exit",
+            "interface Vxlan1", "vxlan source-interface Loopback0",
+            "vxlan vlan 10 vni 10010", "vxlan vni 10010 flood evpn", "exit",
+            "router bgp 65011", "router-id 10.0.0.2",
+            "neighbor 10.0.0.3 remote-as 65012",
+            "neighbor 10.0.0.3 update-source Loopback0",
+            "neighbor 10.0.0.3 ebgp-multihop 2",
+            "vlan 10", "rd auto", "route-target both auto", "exit",
+            "address-family l2vpn evpn", "neighbor 10.0.0.3 activate",
+            "exit-address-family", "exit", "end",
+        ];
+        let ios_cmds = [
+            "enable", "configure terminal", "hostname switch3",
+            "interface Loopback0", "ip address 10.0.0.3 255.255.255.255", "no shutdown", "exit",
+            "interface GigabitEthernet0/0", "ip address 172.16.1.3 255.255.255.254", "no shutdown", "exit",
+            "interface GigabitEthernet0/1", "switchport mode access",
+            "switchport access vlan 110", "no shutdown", "exit",
+            "interface nve1", "source-interface Loopback0",
+            "member vni 10010 vlan 110 ingress-replication",
+            "ingress-replication protocol bgp", "exit",
+            "l2vpn evpn instance 110 vlan-based", "encapsulation vxlan",
+            "rd auto", "route-target both auto", "exit",
+            "router bgp 65012", "bgp router-id 10.0.0.3",
+            "neighbor 10.0.0.2 remote-as 65011",
+            "neighbor 10.0.0.2 update-source Loopback0",
+            "neighbor 10.0.0.2 ebgp-multihop 2",
+            "address-family l2vpn evpn", "neighbor 10.0.0.2 activate",
+            "exit-address-family", "exit", "end",
+        ];
+        for (flavour, cmds, peer) in [
+            (Flavour::Eos, &eos_cmds[..], "10.0.0.3"),
+            (Flavour::Iosxe, &ios_cmds[..], "10.0.0.2"),
+        ] {
+            let io = Io::capture();
+            let mut rt = Router::with_test_ports(flavour, 4);
+            for c in cmds {
+                let out = crate::cli::execute(&mut rt, &io, c);
+                assert!(!out.iter().any(|l| l.starts_with('%')), "{flavour:?} {c:?}: {out:?}");
+            }
+            let first = save_lines(&rt);
+            let mut rt2 = Router::with_test_ports(flavour, 4);
+            load_config(&mut rt2, &io, &first.join("\n"));
+            let second = save_lines(&rt2);
+            assert_eq!(first, second, "round-trip mismatch {flavour:?}:\n{}\n---\n{}", first.join("\n"), second.join("\n"));
+            // State checks on the reloaded router.
+            assert_eq!(rt2.vxlan.vnis[&10010].flood_mode, crate::vxlan::FloodMode::Evpn);
+            assert!(rt2.vxlan.vnis[&10010].evpn_enabled);
+            let nb = &rt2.bgp.neighbours[&ip(peer)];
+            assert_eq!(nb.ebgp_multihop, Some(2));
+            assert!(nb.update_source.is_some());
+            assert!(rt2.mpbgp.peers[&ip(peer)].families.contains(&crate::mpbgp::AddressFamily::evpn()));
+            assert!(rt2.interfaces.iter().any(|i| i.access_vlan.is_some()));
         }
     }
 

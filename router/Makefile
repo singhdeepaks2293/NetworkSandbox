@@ -14,7 +14,7 @@ test:
 # and live-wire lab tests are NOT run here — no Docker in this sandbox.
 verify: test build
 	@ls -lh target/release/router-eos target/release/router-iosxe
-	@test -f FEATURES.md && grep -q "138 features" FEATURES.md
+	@test -f FEATURES.md && grep -q "139 features" FEATURES.md
 	@test -f tests/golden/eos/show-version.txt && grep -q "Drones DRN-7050X" tests/golden/eos/show-version.txt
 
 image-eos:

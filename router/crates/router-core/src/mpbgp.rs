@@ -11,7 +11,7 @@
 //! Address families (AFI/SAFI, RFC 4760 §2):
 //! - 1/1 IPv4 unicast — owned by `crate::bgp`, not repeated here.
 //! - 1/128 IPv4 labelled unicast (RFC 3107) — label NLRI.
-//! - 1/70 EVPN (RFC 7432) — route types 2 (MAC/IP) and 5 (IP prefix).
+//! - 1/70 EVPN (RFC 7432) — route types 2 (MAC/IP), 3 (inclusive multicast) and 5 (IP prefix).
 //! - 1/128 is also the vpnv4 family in practice; vpnv4 is AFI 1
 //!   SAFI 128 with a route distinguisher (RFC 4364 §4.3).
 //! - 2/70 EVPN over IPv6, 2/128 vpnv6 (RFC 4659).
@@ -194,6 +194,34 @@ impl RouteDistinguisher {
     }
 }
 
+
+impl RouteDistinguisher {
+    /// Render as `admin:assigned` (IPv4 admin dotted for type 1).
+    pub fn render(&self) -> String {
+        if self.rd_type == 1 {
+            format!("{}:{}", crate::format_ip(self.admin), self.assigned)
+        } else {
+            format!("{}:{}", self.admin, self.assigned)
+        }
+    }
+    /// Parse `AS:number` or `IPv4:number` (type chosen by form/size).
+    pub fn parse(text: &str) -> Option<Self> {
+        let (a, b) = text.rsplit_once(':')?;
+        let assigned: u32 = b.parse().ok()?;
+        if let Some(ip) = crate::parse_ip(a) {
+            if assigned > 0xffff { return None; }
+            Some(RouteDistinguisher::ipv4(ip, assigned as u16))
+        } else {
+            let asn: u32 = a.parse().ok()?;
+            if asn <= 0xffff {
+                Some(RouteDistinguisher::as2(asn as u16, assigned))
+            } else if assigned <= 0xffff {
+                Some(RouteDistinguisher::as4(asn, assigned as u16))
+            } else { None }
+        }
+    }
+}
+
 /// One VPNv4 / VPNv6 NLRI (RFC 4364 §4.3): RD + labelled IPv4/IPv6
 /// prefix. The label stack is encoded as 3 bytes per label (RFC 3107).
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -296,12 +324,14 @@ impl VpnNlri {
 pub enum EvpnRouteType {
     /// Route type 2: MAC/IP advertisement.
     MacIp = 2,
+    /// Route type 3: inclusive multicast Ethernet tag (IMET).
+    InclusiveMulticast = 3,
     /// Route type 5: IP prefix.
     IpPrefix = 5,
 }
 
 /// One EVPN NLRI (RFC 7432 §7): route type + length + RD + ESI +
-/// type-specific fields. Only types 2 and 5 are implemented; any other
+/// type-specific fields. Types 2, 3 and 5 are implemented; any other
 /// type decodes to `None` (rejected, never approximated).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum EvpnNlri {
@@ -325,6 +355,21 @@ pub enum EvpnNlri {
         label1: u32,
         /// MPLS label 2 (or VNI), when present.
         label2: Option<u32>,
+    },
+    /// Route type 3 (inclusive multicast Ethernet tag, RFC 7432
+    /// §7.3). The PMSI tunnel attribute is a BGP path attribute,
+    /// not part of this NLRI; for VXLAN ingress replication it
+    /// carries tunnel type 6, the VNI in the 24-bit label field
+    /// (RFC 8365 §5.1.3) and the originating VTEP address.
+    InclusiveMulticast {
+        /// Route distinguisher.
+        rd: RouteDistinguisher,
+        /// Ethernet tag ID (0 for VLAN-based service).
+        etag: u32,
+        /// Originating router IP length in bits (32 or 128).
+        ip_len: u8,
+        /// Originating router / VTEP IP (v4 in low 32 bits).
+        ip: u128,
     },
     /// Route type 5 (IP prefix, RFC 7432 §7.5).
     IpPrefix {
@@ -369,9 +414,24 @@ impl EvpnNlri {
                         body.extend_from_slice(&(*ip as u32).to_be_bytes());
                     }
                 }
-                body.extend_from_slice(&encode_label(*label1, label2.is_none()));
+                body.extend_from_slice(&encode_vni_label(*label1));
                 if let Some(l2) = label2 {
-                    body.extend_from_slice(&encode_label(*l2, true));
+                    body.extend_from_slice(&encode_vni_label(*l2));
+                }
+                let len = (body.len() - len_pos - 1) as u8;
+                body[len_pos] = len;
+            }
+            EvpnNlri::InclusiveMulticast { rd, etag, ip_len, ip } => {
+                body.push(3);
+                let len_pos = body.len();
+                body.push(0);
+                body.extend_from_slice(&rd.encode());
+                body.extend_from_slice(&etag.to_be_bytes());
+                body.push(*ip_len);
+                if *ip_len == 128 {
+                    body.extend_from_slice(&ip.to_be_bytes());
+                } else {
+                    body.extend_from_slice(&(*ip as u32).to_be_bytes());
                 }
                 let len = (body.len() - len_pos - 1) as u8;
                 body[len_pos] = len;
@@ -398,7 +458,7 @@ impl EvpnNlri {
                         body.extend_from_slice(&(*gw as u32).to_be_bytes());
                     }
                 }
-                body.extend_from_slice(&encode_label(*label, true));
+                body.extend_from_slice(&encode_vni_label(*label));
                 let len = (body.len() - len_pos - 1) as u8;
                 body[len_pos] = len;
             }
@@ -406,7 +466,7 @@ impl EvpnNlri {
         body
     }
 
-    /// Decode an EVPN NLRI. Only route types 2 and 5 are accepted.
+    /// Decode an EVPN NLRI. Route types 2, 3 and 5 are accepted.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 2 {
             return None;
@@ -450,17 +510,38 @@ impl EvpnNlri {
                 if b.len() < off + 3 {
                     return None;
                 }
-                let (label1, bos1) = decode_label(&b[off..off + 3]);
+                let label1 = decode_vni_label(&b[off..off + 3]);
                 off += 3;
                 let mut label2 = None;
-                if bos1 == 0 {
+                if b.len() >= off + 3 {
                     if b.len() < off + 3 {
                         return None;
                     }
-                    let (l2, _) = decode_label(&b[off..off + 3]);
+                    let l2 = decode_vni_label(&b[off..off + 3]);
                     label2 = Some(l2);
                 }
                 Some(EvpnNlri::MacIp { rd, esi, etag, mac_len, mac, ip_len, ip, label1, label2 })
+            }
+            3 => {
+                if b.len() < 8 + 4 + 1 + 4 {
+                    return None;
+                }
+                let rd = RouteDistinguisher::decode(&b[0..8])?;
+                let etag = u32::from_be_bytes([b[8], b[9], b[10], b[11]]);
+                let ip_len = b[12];
+                let ip: u128 = if ip_len == 128 {
+                    if b.len() < 13 + 16 {
+                        return None;
+                    }
+                    let mut v = [0u8; 16];
+                    v.copy_from_slice(&b[13..29]);
+                    u128::from_be_bytes(v)
+                } else if ip_len == 32 {
+                    u32::from_be_bytes([b[13], b[14], b[15], b[16]]) as u128
+                } else {
+                    return None;
+                };
+                Some(EvpnNlri::InclusiveMulticast { rd, etag, ip_len, ip })
             }
             5 => {
                 if b.len() < 8 + 10 + 4 + 1 + 1 + 3 {
@@ -506,12 +587,72 @@ impl EvpnNlri {
                 if b.len() < off + 3 {
                     return None;
                 }
-                let (label, _) = decode_label(&b[off..off + 3]);
+                let label = decode_vni_label(&b[off..off + 3]);
                 Some(EvpnNlri::IpPrefix { rd, esi, etag, ip_len, ip, gw_len, gw, label })
             }
             _ => None,
         }
     }
+}
+
+
+impl EvpnNlri {
+    /// Route type number (RFC 7432 §7).
+    pub fn route_type(&self) -> u8 {
+        match self {
+            EvpnNlri::MacIp { .. } => 2,
+            EvpnNlri::InclusiveMulticast { .. } => 3,
+            EvpnNlri::IpPrefix { .. } => 5,
+        }
+    }
+    /// Route distinguisher carried by every EVPN route type.
+    pub fn rd(&self) -> RouteDistinguisher {
+        match self {
+            EvpnNlri::MacIp { rd, .. } => *rd,
+            EvpnNlri::InclusiveMulticast { rd, .. } => *rd,
+            EvpnNlri::IpPrefix { rd, .. } => *rd,
+        }
+    }
+    /// VNI/label carried in the NLRI itself. RT-3 carries its VNI in
+    /// the PMSI tunnel attribute instead, so this returns `None`.
+    pub fn vni(&self) -> Option<u32> {
+        match self {
+            EvpnNlri::MacIp { label1, .. } => Some(*label1),
+            EvpnNlri::InclusiveMulticast { .. } => None,
+            EvpnNlri::IpPrefix { label, .. } => Some(*label),
+        }
+    }
+    /// Split a concatenated MP_REACH/MP_UNREACH EVPN NLRI field into
+    /// individual routes. Unknown route types are skipped by length
+    /// (never approximated); a truncated tail ends the split.
+    pub fn split_wire(bytes: &[u8]) -> Vec<(Vec<u8>, Option<EvpnNlri>)> {
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        while off + 2 <= bytes.len() {
+            let len = bytes[off + 1] as usize;
+            if off + 2 + len > bytes.len() {
+                break;
+            }
+            let raw = bytes[off..off + 2 + len].to_vec();
+            let decoded = EvpnNlri::decode(&raw);
+            out.push((raw, decoded));
+            off += 2 + len;
+        }
+        out
+    }
+}
+
+/// Encode a VXLAN VNI into the 24-bit EVPN label field. RFC 8365
+/// §5.1.3: the entire 24-bit field encodes the VNI (it is not an
+/// MPLS 20-bit label + TC + bottom-of-stack).
+pub fn encode_vni_label(vni: u32) -> [u8; 3] {
+    let b = (vni & 0x00ff_ffff).to_be_bytes();
+    [b[1], b[2], b[3]]
+}
+
+/// Decode the 24-bit EVPN VNI label field (RFC 8365 §5.1.3).
+pub fn decode_vni_label(bytes: &[u8]) -> u32 {
+    u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]])
 }
 
 /// Encode one 3-byte MPLS label (20-bit label + 3 experimental bits +
@@ -813,7 +954,8 @@ impl Community {
 pub struct ExtendedCommunity(pub [u8; 8]);
 
 impl ExtendedCommunity {
-    /// Route-target extended community (type 0x00, subtype 0x02).
+    /// Route-target extended community, 2-byte AS form
+    /// (RFC 4360 §4: type 0x00, subtype 0x02).
     pub fn route_target(asn: u16, num: u32) -> Self {
         let mut b = [0u8; 8];
         b[0] = 0x00;
@@ -822,13 +964,94 @@ impl ExtendedCommunity {
         b[4..8].copy_from_slice(&num.to_be_bytes());
         ExtendedCommunity(b)
     }
-    /// `true` when this is a route-target community.
-    pub fn is_route_target(&self) -> bool {
-        self.0[0] == 0x00 && self.0[1] == 0x02
+    /// Route-target, IPv4 administrator form (type 0x01, subtype 0x02).
+    pub fn route_target_ipv4(ip: u32, num: u16) -> Self {
+        let mut b = [0u8; 8];
+        b[0] = 0x01;
+        b[1] = 0x02;
+        b[2..6].copy_from_slice(&ip.to_be_bytes());
+        b[6..8].copy_from_slice(&num.to_be_bytes());
+        ExtendedCommunity(b)
     }
-    /// Render as hex.
+    /// Route-target, 4-byte AS form (type 0x02, subtype 0x02).
+    pub fn route_target_as4(asn: u32, num: u16) -> Self {
+        let mut b = [0u8; 8];
+        b[0] = 0x02;
+        b[1] = 0x02;
+        b[2..6].copy_from_slice(&asn.to_be_bytes());
+        b[6..8].copy_from_slice(&num.to_be_bytes());
+        ExtendedCommunity(b)
+    }
+    /// Auto route-target for a VNI: local-AS:VNI (RFC 8365 §5.1.2).
+    /// With a 4-byte AS the VNI does not fit the 2-byte local
+    /// administrator field, so `None` (manual RT required).
+    pub fn auto_route_target(local_as: u32, vni: u32) -> Option<Self> {
+        if local_as <= 0xffff {
+            Some(ExtendedCommunity::route_target(local_as as u16, vni))
+        } else {
+            None
+        }
+    }
+    /// Encapsulation extended community (RFC 9012 §4.1, obsoleting
+    /// RFC 5512): transitive opaque type 0x03, subtype 0x0c, four
+    /// reserved zero octets, 2-octet tunnel type (8 = VXLAN).
+    pub fn encapsulation(tunnel_type: u16) -> Self {
+        let mut b = [0u8; 8];
+        b[0] = 0x03;
+        b[1] = 0x0c;
+        b[6..8].copy_from_slice(&tunnel_type.to_be_bytes());
+        ExtendedCommunity(b)
+    }
+    /// VXLAN encapsulation community (tunnel type 8).
+    pub fn encapsulation_vxlan() -> Self {
+        ExtendedCommunity::encapsulation(8)
+    }
+    /// `true` when this is a route-target community (any admin form).
+    pub fn is_route_target(&self) -> bool {
+        self.0[1] == 0x02 && matches!(self.0[0], 0x00..=0x02)
+    }
+    /// Tunnel type when this is an encapsulation community.
+    pub fn tunnel_type(&self) -> Option<u16> {
+        if self.0[0] == 0x03 && self.0[1] == 0x0c {
+            Some(u16::from_be_bytes([self.0[6], self.0[7]]))
+        } else {
+            None
+        }
+    }
+    /// Route-target assigned-number suffix (the VNI for auto RTs).
+    pub fn rt_suffix(&self) -> Option<u32> {
+        match (self.0[0], self.0[1]) {
+            (0x00, 0x02) => Some(u32::from_be_bytes([self.0[4], self.0[5], self.0[6], self.0[7]])),
+            (0x01, 0x02) | (0x02, 0x02) => Some(u16::from_be_bytes([self.0[6], self.0[7]]) as u32),
+            _ => None,
+        }
+    }
+    /// Parse `AS:number` / `IPv4:number` route-target text.
+    pub fn parse_route_target(text: &str) -> Option<Self> {
+        let (a, b) = text.rsplit_once(':')?;
+        let num: u32 = b.parse().ok()?;
+        if let Some(ip) = crate::parse_ip(a) {
+            if num > 0xffff { return None; }
+            Some(ExtendedCommunity::route_target_ipv4(ip, num as u16))
+        } else {
+            let asn: u32 = a.parse().ok()?;
+            if asn <= 0xffff {
+                Some(ExtendedCommunity::route_target(asn as u16, num))
+            } else if num <= 0xffff {
+                Some(ExtendedCommunity::route_target_as4(asn, num as u16))
+            } else { None }
+        }
+    }
+    /// Render route-targets as `admin:number`, encapsulation as
+    /// `encap:<tunnel-type>`, anything else as hex.
     pub fn render(&self) -> String {
-        self.0.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join("")
+        match (self.0[0], self.0[1]) {
+            (0x00, 0x02) => format!("{}:{}", u16::from_be_bytes([self.0[2], self.0[3]]), self.rt_suffix().unwrap_or(0)),
+            (0x01, 0x02) => format!("{}:{}", crate::format_ip(u32::from_be_bytes([self.0[2], self.0[3], self.0[4], self.0[5]])), self.rt_suffix().unwrap_or(0)),
+            (0x02, 0x02) => format!("{}:{}", u32::from_be_bytes([self.0[2], self.0[3], self.0[4], self.0[5]]), self.rt_suffix().unwrap_or(0)),
+            (0x03, 0x0c) => format!("encap:{}", self.tunnel_type().unwrap_or(0)),
+            _ => self.0.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(""),
+        }
     }
 }
 
@@ -889,12 +1112,8 @@ impl std::fmt::Display for Community {
 }
 
 impl std::fmt::Display for ExtendedCommunity {
-    /// Render as hex.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for b in self.0 {
-            write!(f, "{:02x}", b)?;
-        }
-        Ok(())
+        write!(f, "{}", self.render())
     }
 }
 
@@ -902,6 +1121,59 @@ impl std::fmt::Display for LargeCommunity {
     /// Render as `global:local1:local2`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}:{}:{}", self.global, self.local1, self.local2)
+    }
+}
+
+
+/// PMSI tunnel attribute (RFC 6514 §5), carried on EVPN RT-3 routes
+/// (RFC 7432 §7.3). Tunnel type 6 = ingress replication; the tunnel
+/// identifier is then the originating PE/VTEP address and the label
+/// field carries the VNI for VXLAN (RFC 8365 §5.1.3).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PmsiTunnel {
+    /// Flags octet (bit 0x01 = leaf information required).
+    pub flags: u8,
+    /// Tunnel type (6 = ingress replication).
+    pub tunnel_type: u8,
+    /// 24-bit label field (VNI for VXLAN).
+    pub label: u32,
+    /// Tunnel identifier bytes (VTEP address for ingress replication).
+    pub tunnel_id: Vec<u8>,
+}
+
+impl PmsiTunnel {
+    /// Ingress-replication PMSI for one VNI/VTEP (RFC 7432 §7.3).
+    pub fn ingress_replication(vni: u32, vtep: u32) -> Self {
+        PmsiTunnel { flags: 0, tunnel_type: 6, label: vni, tunnel_id: vtep.to_be_bytes().to_vec() }
+    }
+    /// Encode the attribute value.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + self.tunnel_id.len());
+        out.push(self.flags);
+        out.push(self.tunnel_type);
+        out.extend_from_slice(&encode_vni_label(self.label));
+        out.extend_from_slice(&self.tunnel_id);
+        out
+    }
+    /// Decode an attribute value.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 5 {
+            return None;
+        }
+        Some(PmsiTunnel {
+            flags: bytes[0],
+            tunnel_type: bytes[1],
+            label: decode_vni_label(&bytes[2..5]),
+            tunnel_id: bytes[5..].to_vec(),
+        })
+    }
+    /// Tunnel identifier as an IPv4 VTEP, when it is 4 bytes.
+    pub fn tunnel_ipv4(&self) -> Option<u32> {
+        if self.tunnel_id.len() == 4 {
+            Some(u32::from_be_bytes([self.tunnel_id[0], self.tunnel_id[1], self.tunnel_id[2], self.tunnel_id[3]]))
+        } else {
+            None
+        }
     }
 }
 
@@ -923,6 +1195,11 @@ pub struct MpPath {
     pub local_pref: u32,
     /// AS_PATH length (segment count approximation: number of ASes).
     pub as_path_len: usize,
+    /// Full AS_PATH as received (for loop detection / show).
+    pub as_path: Vec<u32>,
+    /// PMSI tunnel attribute (RFC 6514 §5) when present: flags,
+    /// tunnel type, 24-bit label/VNI field, tunnel identifier.
+    pub pmsi: Option<PmsiTunnel>,
     /// MED (0 when absent).
     pub med: u32,
     /// Origin (0 IGP, 1 EGP, 2 incomplete).
@@ -1007,6 +1284,8 @@ pub struct MpPeer {
     pub add_path: Vec<AddressFamily>,
     /// Graceful restart state for this peer.
     pub graceful_restart: GracefulRestart,
+    /// `neighbor <ip> send-community` in an MP address family.
+    pub send_community: bool,
     /// Paths received from this peer, keyed by (family, NLRI bytes).
     pub paths: HashMap<(AddressFamily, Vec<u8>), MpPath>,
 }
@@ -1021,6 +1300,7 @@ impl MpPeer {
             rr_client: false,
             add_path: Vec::new(),
             graceful_restart: GracefulRestart::default(),
+            send_community: false,
             paths: HashMap::new(),
         }
     }
@@ -1472,6 +1752,8 @@ mod tests {
             next_hop_v6: false,
             local_pref,
             as_path_len: as_len,
+            as_path: Vec::new(),
+            pmsi: None,
             med: 0,
             origin: 0,
             external,
@@ -1669,6 +1951,8 @@ mod tests {
             next_hop_v6: false,
             local_pref: 100,
             as_path_len: 1,
+            as_path: vec![65000],
+            pmsi: None,
             med: 0,
             origin: 0,
             external: true,

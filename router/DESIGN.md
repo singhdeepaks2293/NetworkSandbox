@@ -763,3 +763,27 @@ Merge decisions (recorded in code, 2026-12-03):
   `snmp-trap-*` classes added 2026-12-02, §13a). Feature count is
   138, not 74 (64 Phase 2 features added 2026-12-02, §13b).
 - `enable secret` is stored in memory and never written to disk.
+
+## 13d. EVPN-VXLAN lab build (2026-12-09)
+
+Registry 138 → 139 (`l2-bridging` added; `vxlan` now depends on
+`ip-routing` + `l2-bridging`). Access-port VLAN bridging with MAC
+learning/ageing (300 s, Cisco default), VXLAN encap/decap with
+ingress replication (static flood list or EVPN Type 3), and EVPN
+Type 2/3 (Type 5 codec + consumption) over MP-BGP AFI 25/SAFI 70
+are REAL: MP capability negotiation in OPEN, MP_REACH/MP_UNREACH,
+extended communities (RT + encapsulation VXLAN type 8), PMSI
+ingress-replication (tunnel type 6, VNI in the 24-bit label field
+per RFC 8365 §5.1.3), auto RD router-id:VNI, auto RT local-AS:VNI
+with import by RT suffix (cross-AS leaves), `ebgp-multihop` TTL,
+`update-source Loopback<n>`, EOS `interface Vxlan1` / IOS-XE
+`interface nve1` modes, EOS `vlan <v>` under `router bgp` and
+IOS-XE `l2vpn evpn instance <v> vlan-based` EVPN contexts.
+NOT IMPLEMENTED: ARP suppression, MAC mobility sequence,
+multihoming Type 1/4, L3 VNI/IRB dataplane, multicast underlay,
+trunk ports/STP. Lab: `examples/containerlab-evpn-vxlan/`
+(PacketSwitch article topology; live-wire run owed on host —
+sandbox has no Docker/containerlab and raw sockets are denied).
+BGP sessions are kernel TCP; the lab mirrors underlay addressing
+into the container netns as scaffolding (documented in the lab
+README), it is not a model of a real switch kernel.

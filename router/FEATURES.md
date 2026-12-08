@@ -1,4 +1,4 @@
-# Router Features — 138 features
+# Router Features — 139 features
 
 Real router feature catalogue (DESIGN.md §3). Status is ONLY
 `implemented` or `not-implemented`: there is no emulated category.
@@ -107,7 +107,8 @@ auto-enable their feature silently. `show features` lists state;
 | `loopback` | `ip-routing` | both |
 | `sr-mpls` | `mpls` | both |
 | `srv6` | `ipv6-routing` | both |
-| `vxlan` | `ip-routing` | both |
+| `l2-bridging` | — | both |
+| `vxlan` | `ip-routing`, `l2-bridging` | both |
 | `evpn` | `mp-bgp`, `vxlan` | both |
 | `mpls-ldp` | `mpls` | both |
 | `mpls-l3vpn` | `mpls`, `mp-bgp`, `vrf` | both |
@@ -173,7 +174,7 @@ auto-enable their feature silently. `show features` lists state;
 Coverage is enforced by the unit test
 `features::tests::features_doc_covers_every_registry_id` (in
 `crates/router-core/src/features.rs`): it asserts the header says
-"138 features" and that every registry id appears here in backticks.
+"139 features" and that every registry id appears here in backticks.
 `make verify` greps the same count.
 
 
@@ -181,8 +182,9 @@ Coverage is enforced by the unit test
 
 - `sr-mpls` — implemented — Segment Routing MPLS (SRGB must be configured; no invented default)
 - `srv6` — implemented — SRv6 uSID / End / End.DT4 / DT6 (Cisco CLI form UNVERIFIED)
-- `vxlan` — implemented — VXLAN encap/decap UDP 4789
-- `evpn` — implemented — EVPN RT-2/RT-5 via MP-BGP
+- `l2-bridging` — implemented — access-port VLAN bridging + MAC learning/ageing (IEEE 802.1Q)
+- `vxlan` — implemented — VXLAN L2 overlay encap/decap + ingress replication, UDP 4789 (RFC 7348)
+- `evpn` — implemented — EVPN Type 2/3/5 via MP-BGP AFI 25/SAFI 70 (RFC 7432/8365)
 - `mpls-ldp` — implemented — LDP (hello 5/hold 15 secondary-only, labelled)
 - `mpls-l3vpn` — implemented — MPLS L3VPN
 - `mpls-l2vpn` — implemented — VPWS pseudowire (VPLS stays NOT IMPLEMENTED)
@@ -195,7 +197,7 @@ Coverage is enforced by the unit test
 - `msdp` — implemented — MSDP TCP 639
 - `glbp` — implemented (IOS-XE only) — GLBP (hello 3/hold 10 secondary-only, labelled)
 - `varp` — implemented (EOS only) — VARP anycast gateway
-- `svi` — implemented — SVI (EOS Vlan) / BDI (IOS-XE)
+- `svi` — implemented — SVI (EOS Vlan) / BDI (IOS-XE) interface configuration; IRB dataplane not implemented
 - `interface-ranges` — implemented — interface ranges (EOS grammar UNVERIFIED, flagged)
 - `reflexive-acl` — implemented (IOS-XE only)
 - `time-acl` — implemented — time-range ACLs (EOS form UNVERIFIED, Cisco form on both)
