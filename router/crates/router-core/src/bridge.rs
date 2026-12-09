@@ -191,7 +191,11 @@ pub fn send_vxlan(rt: &mut Router, io: &Io, vni: u32, dst_vtep: u32, inner: &[u8
         return false;
     }
     let Some(dst_mac) = arp::lookup(rt, next_hop) else {
-        let _ = arp::send_request(rt, io, out_if, next_hop);
+        // Rate-limit the ARP request (1/sec per target, as in
+        // forward.rs); the drop is counted per frame.
+        if rt.arp.should_request(next_hop, Instant::now()) {
+            let _ = arp::send_request(rt, io, out_if, next_hop);
+        }
         if let Some(v) = rt.vxlan.vnis.get_mut(&vni) {
             v.counters.no_arp_drops += 1;
         }

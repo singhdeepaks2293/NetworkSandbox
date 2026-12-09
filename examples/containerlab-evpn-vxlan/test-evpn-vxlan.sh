@@ -438,11 +438,13 @@ show_any_contains $SW1_PORT "10010|10020" \
 show_any_contains $SW3_PORT "10010|10020" \
     "switch3 EVPN RIB has VNI 10010/10020 routes" \
     "show bgp l2vpn evpn" "show ip bgp l2vpn evpn"
-show_any_contains $SW1_PORT "evpn|10\.0\.0\.3" \
-    "switch1 VXLAN flood list now EVPN-driven" \
-    "show vxlan" "show vxlan vni" "show vxlan address-table"
-show_any_contains $SW3_PORT "evpn|10\.0\.0\.2" \
-    "switch3 NVE peer now EVPN-driven" \
+# Flood list must actually contain the peer VTEP (a bare
+# "flood evpn []" once passed on the word evpn -- Entry 4).
+show_any_contains $SW1_PORT "flood evpn \[[^]]*10\.0\.0\.3" \
+    "switch1 VXLAN flood list EVPN-driven (peer 10.0.0.3 present)" \
+    "show vxlan vni"
+show_any_contains $SW3_PORT "10\.0\.0\.2" \
+    "switch3 NVE peer now EVPN-driven (peer 10.0.0.2 present)" \
     "show nve peers" "show nve vni"
 
 sleep 3

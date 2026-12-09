@@ -1280,7 +1280,20 @@ impl Router {
         // Idempotent: the periodic interface re-scan (lib.rs) calls this
         // for every discovered name each second; without the dedupe the
         // port list (and AF_PACKET sockets) grew without bound.
-        if let Some(existing) = self.interfaces.iter().find(|i| i.ifname == ifname) {
+        if let Some(existing) = self.interfaces.iter_mut().find(|i| i.ifname == ifname) {
+            // The port may have been created (explicit --ports)
+            // before containerlab wired the link, when /sys had no
+            // entry and a derived MAC was used. Adopt the kernel
+            // MAC once the interface exists: a daemon MAC that
+            // differs from the kernel MAC creates two ARP
+            // responders per address, and transit frames forwarded
+            // to the derived MAC are dropped by the peer kernel at
+            // L2 (EVPN lab Entry 4).
+            if let Some(sys_mac) = read_iface_mac(ifname) {
+                if existing.mac != sys_mac {
+                    existing.mac = sys_mac;
+                }
+            }
             return existing.index;
         }
         let index = self.interfaces.len() + 1;

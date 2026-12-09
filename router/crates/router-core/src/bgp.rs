@@ -79,7 +79,12 @@ pub const BGP_CONNECT_RETRY_SECS: u16 = 120;
 /// Timeout for a single active TCP connect attempt, milliseconds.
 /// A refused loopback connect returns instantly; a black-holed peer
 /// stalls the tick loop by at most this long, once per retry cycle.
-pub const BGP_CONNECT_TIMEOUT_MS: u64 = 200;
+/// Must outlive transit ARP resolution + one SYN retransmit: a
+/// multihop connect whose first SYN is dropped at a transit
+/// router's ARP miss only succeeds on the ~1 s retransmit, so a
+/// sub-second timeout makes reconnect a lottery (EVPN lab
+/// Entry 4).
+pub const BGP_CONNECT_TIMEOUT_MS: u64 = 3000;
 /// Largest BGP message, bytes (RFC 4271 §4: 19..=4096).
 pub const BGP_MAX_MSG_LEN: usize = 4096;
 /// BGP message header length, bytes (RFC 4271 §4: marker + length +

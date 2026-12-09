@@ -331,3 +331,74 @@ tick_makes_no_connect_attempts_when_disabled_or_shutdown.
 Pending lab re-run: expect SYN 10.0.0.2->10.0.0.3:179 forwarded
 through switch2 (in eth1, out eth2), EVPN session Established,
 type-2/3 exchange, host pings across EVPN/VXLAN.
+
+---
+
+## Entry 4 — 2026-12-09 — EVPN data plane: flood list empty, session asymmetric
+
+### Symptom
+
+After Entry 2/3 fixes (a761efa): stages 0/1/2/MTU ALL PASS,
+EVPN control plane PASS (session Established, RIB, type-3),
+but EVPN host pings fail both tenants, MAC tables local-only,
+`show vxlan vni` shows `flood evpn []` (empty) with
+no-arp-drops 49 (switch1) / 22 (switch3) despite encap/decap
+non-zero from static stages. Post-run asymmetry: switch3 sees
+EVPN session Established (PfxRcd 5, up 5m22s), switch1 sees
+neighbour 10.0.0.3 Idle with repeated connect timeouts.
+Capture verify2 (240 s, switch1 eth1): BGP establishment +
+84 UDP/4789 VXLAN frames, inner ARP/ICMP both ways in stage 1;
+daemon ARP who-has/is-at pairs repeating per ping second even
+in the success case, suggesting ARP entry not retained/reused
+between frames.
+
+### Capture evidence
+
+2026-12-09 14:44-14:49 IST, three-point capture across a
+reconnect cycle (lab-state/capture-e4-sw{1eth1,2eth1,2eth2}.pcap):
+simultaneous-open SYNs both ways, SYN-ACK retransmits at
++0/+1/+3 s, final ACK never appears, RST ~8 s later; zero
+UDP/4789 on switch1 eth1 during failed host ping. Smoking
+gun in the same capture: ARP Reply 172.16.1.1 is-at
+aa:c1:ab:fb:05:d7 sent TWICE with different source MACs —
+kernel veth aa:c1:ab:fb:05:d7 and daemon-derived
+02:20:eb:40:f7:78. Consoles: flood evpn [] and local-only
+EVPN routes on BOTH VTEPs during the window; switch2 ARP
+entries happened to hold veth MACs at check time and the
+session re-established after the window (Estab, PfxRcd 4) —
+race-dependent, as predicted.
+
+### How the root cause was found
+
+Code audit of ARP/MAC identity, EVPN consumption, RT import,
+session teardown. Consumption/RT/PMSI wiring verified correct
+and symmetric; identity path was not: add_port reads MAC from
+/sys once, ports are created before containerlab wires links,
+derived-MAC fallback, dedupe early-return never refreshed it.
+
+### Root cause
+
+Dual MAC identity: daemon derived MAC != kernel veth MAC,
+permanently. Two ARP responders per address; peers learn
+whichever answered last. Daemon forwarding (promiscuous
+AF_PACKET) works with either MAC — static VXLAN passes — but
+transit frames forwarded to the derived MAC are dropped by
+the peer kernel at L2. Directional ARP race => one direction's
+UPDATEs/keepalives vanish => hold expiry => close_session
+erases received EVPN state (flood [], local-only MACs).
+Amplifier: 200 ms BGP connect timeout cannot survive one
+transit ARP-miss SYN drop + 1 s retransmit, so reconnect was
+a 120 s-retry lottery. Script asserts also passed on
+originated state / the word "evpn" in "flood evpn []".
+
+### How it was solved
+
+Adopt kernel MAC from /sys/class/net once the interface
+appears (add_port re-scan + poll_links); BGP connect timeout
+200 ms -> 3 s; VXLAN encap ARP requests rate-limited
+(should_request); script flood assert now requires peer VTEP
+present in the flood list.
+
+### Verification capture
+
+Pending.

@@ -481,6 +481,16 @@ pub fn poll_links(rt: &mut Router) -> bool {
             rt.interfaces[i].last_change = now;
             changed = true;
         }
+        // Adopt the kernel MAC once the interface exists in /sys
+        // (ports created before the link was wired carry a derived
+        // MAC; dual ARP identity breaks transit kernel delivery —
+        // EVPN lab Entry 4).
+        if let Some(sys_mac) = crate::model::read_iface_mac(&rt.interfaces[i].ifname) {
+            if rt.interfaces[i].mac != sys_mac {
+                rt.interfaces[i].mac = sys_mac;
+                changed = true;
+            }
+        }
     }
     if changed {
         rt.rebuild_connected();
