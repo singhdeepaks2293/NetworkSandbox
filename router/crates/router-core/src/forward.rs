@@ -97,9 +97,14 @@ pub fn resolve_egress(rt: &Router, dst: u32, vrf: &str) -> Option<(u32, usize)> 
             return Some((next_hop, out_if));
         }
         if next_hop == target {
-            // Interface route (next-hop = destination itself):
-            // ARP for the destination on that interface.
-            return route.out_if.map(|out_if| (target, out_if));
+            // True interface route (no next-hop configured): ARP
+            // for the destination on that interface. A route
+            // whose next-hop IS the destination is self-referential
+            // and unresolvable here (install resolves those).
+            return match route.next_hop {
+                None => route.out_if.map(|out_if| (target, out_if)),
+                Some(_) => None,
+            };
         }
         target = next_hop;
     }

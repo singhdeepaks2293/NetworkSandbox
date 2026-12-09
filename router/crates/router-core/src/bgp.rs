@@ -337,6 +337,10 @@ impl BgpPath {
 /// at once); collision resolution (RFC 4271 §6.8) drops one of them.
 #[derive(Debug)]
 pub struct BgpConn {
+    /// Stable identity across index shifts (collision resolution
+    /// removes connections, shifting indices; dead-connection
+    /// reaping by index then killed the survivor — Entry 5 flap).
+    pub id: u64,
     /// The socket (nonblocking).
     pub stream: TcpStream,
     /// True when we initiated this connection (active connect).
@@ -347,6 +351,12 @@ pub struct BgpConn {
     pub tx_buf: Vec<u8>,
     /// A valid OPEN arrived on this connection.
     pub open_received: bool,
+}
+
+fn next_conn_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// One queued advertisement for a peer (MRAI-gated).
@@ -1639,12 +1649,14 @@ fn try_connect(
             if stream.set_nonblocking(true).is_err() {
                 if let Some(nb) = rt.bgp.neighbours.get_mut(&peer_ip) {
                     nb.state = BgpState_::Active;
-                    nb.connect_retry_at = Some(now + Duration::from_secs(retry_secs as u64));
+                    nb.connect_retry_at =
+                        Some(now + Duration::from_secs(retry_secs.min(15) as u64));
                 }
                 return;
             }
             let our_id = bgp_router_id(rt).unwrap_or(0);
             conns.entry(peer_ip).or_default().push(BgpConn {
+                id: next_conn_id(),
                 stream,
                 outgoing: true,
                 rx_buf: Vec::new(),
@@ -1680,7 +1692,13 @@ fn try_connect(
             ));
             if let Some(nb) = rt.bgp.neighbours.get_mut(&peer_ip) {
                 nb.state = BgpState_::Active;
-                nb.connect_retry_at = Some(now + Duration::from_secs(retry_secs as u64));
+                // Connect failures retry sooner than the full
+                // connect-retry timer: at boot the peer/mirroring
+                // may simply not be ready yet, and sleeping the
+                // full 120 s makes establishment a timing lottery
+                // (EVPN lab Entry 5 verification run).
+                nb.connect_retry_at =
+                    Some(now + Duration::from_secs(retry_secs.min(15) as u64));
             }
         }
     }
@@ -1785,6 +1803,7 @@ fn accept_pending(rt: &mut Router, conns: &mut HashMap<u32, Vec<BgpConn>>) {
             format_ip(peer_ip)
         ));
         conns.entry(peer_ip).or_default().push(BgpConn {
+            id: next_conn_id(),
             stream,
             outgoing: false,
             rx_buf: Vec::new(),
@@ -1903,7 +1922,7 @@ pub fn tick(rt: &mut Router, io: &Io, now: Instant) {
     // Snapshot keys: processing a message may close sessions (which
     // mutates the map), so work from a fixed list.
     let conn_keys: Vec<u32> = conns.keys().copied().collect();
-    let mut dead: Vec<(u32, usize)> = Vec::new();
+    let mut dead: Vec<(u32, u64)> = Vec::new();
     for peer_ip in conn_keys {
         let nconns = conns.get(&peer_ip).map(|v| v.len()).unwrap_or(0);
         for idx in 0..nconns {
@@ -1918,7 +1937,9 @@ pub fn tick(rt: &mut Router, io: &Io, now: Instant) {
                 flush_conn(conn)
             };
             if !alive {
-                dead.push((peer_ip, idx));
+                if let Some(conn) = conns.get(&peer_ip).and_then(|l| l.get(idx)) {
+                    dead.push((peer_ip, conn.id));
+                }
                 continue;
             }
             // Nonblocking read until WouldBlock or EOF.
@@ -1958,7 +1979,9 @@ pub fn tick(rt: &mut Router, io: &Io, now: Instant) {
             // collision loser, sent before the FIN): frame and
             // dispatch them before reaping the connection.
             if read_closed {
-                dead.push((peer_ip, idx));
+                if let Some(conn) = conns.get(&peer_ip).and_then(|l| l.get(idx)) {
+                    dead.push((peer_ip, conn.id));
+                }
             }
             // Frame and dispatch complete messages.
             loop {
@@ -2009,7 +2032,7 @@ pub fn tick(rt: &mut Router, io: &Io, now: Instant) {
     // (the hold timer is the backstop when both die at once).
     dead.sort_unstable();
     dead.dedup();
-    for (peer_ip, idx) in dead.into_iter().rev() {
+    for (peer_ip, conn_id) in dead.into_iter().rev() {
         let had_session = rt
             .bgp
             .neighbours
@@ -2021,8 +2044,8 @@ pub fn tick(rt: &mut Router, io: &Io, now: Instant) {
             })
             .unwrap_or(false);
         if let Some(list) = conns.get_mut(&peer_ip) {
-            if idx < list.len() {
-                let conn = list.remove(idx);
+            if let Some(pos) = list.iter().position(|c| c.id == conn_id) {
+                let conn = list.remove(pos);
                 let _ = conn.stream.shutdown(std::net::Shutdown::Both);
             }
             if list.is_empty() {
@@ -2573,12 +2596,21 @@ fn install_bgp_route(rt: &mut Router, path: &BgpPath) {
     } else {
         BgpAdKind::EBgp
     };
+    // Self-referential next-hop (own loopback advertised over a
+    // multihop session, next-hop = the loopback itself): store
+    // the resolved underlay next-hop, or dataplane recursion has
+    // no second route to resolve through (EVPN lab Entry 5).
+    let installed_next_hop = if path.next_hop == path.prefix {
+        via.next_hop.unwrap_or(via.prefix)
+    } else {
+        path.next_hop
+    };
     rt.rib.withdraw(path.prefix, path.len, "default", "B");
     rt.rib.install(Route {
         prefix: path.prefix,
         len: path.len,
         vrf: "default".to_string(),
-        next_hop: Some(path.next_hop),
+        next_hop: Some(installed_next_hop),
         out_if: via.out_if,
         admin_distance: admin_distance(rt.flavour, kind),
         metric: path.med,
@@ -4104,6 +4136,7 @@ mod tests {
             let (server, _) = listener.accept().unwrap();
             drop(client);
             BgpConn {
+                id: next_conn_id(),
                 stream: server,
                 outgoing,
                 rx_buf: Vec::new(),
