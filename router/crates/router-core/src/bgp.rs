@@ -380,6 +380,10 @@ pub struct BgpState {
     pub listen_port: u16,
     /// Bound listeners (one per local IPv4 address), nonblocking.
     pub listeners: Vec<TcpListener>,
+    /// Last bind-failure log instant per address, so convergent
+    /// re-binding (see `bind_missing_listeners`) does not spam the
+    /// log ring while an address is not yet kernel-local.
+    pub listen_fail_logged: HashMap<u32, Instant>,
     /// Live TCP connections, keyed by neighbour IP. Incoming
     /// connections from unknown peers live here under their source IP
     /// until their OPEN is validated.
@@ -421,6 +425,7 @@ impl Default for BgpState {
             timers: (BGP_KEEPALIVE_SECS, BGP_HOLD_SECS),
             listen_port: BGP_PORT,
             listeners: Vec::new(),
+            listen_fail_logged: HashMap::new(),
             conns: HashMap::new(),
             loc_rib: HashMap::new(),
             pending: HashMap::new(),
@@ -1234,17 +1239,66 @@ fn parse_update(body: &[u8]) -> Result<BgpMessage, (u8, u8)> {
 
 /// Bind a nonblocking `TcpListener` per local IPv4 address on
 /// `listen_port` (RFC 4271 §8: port 179). Bind failures are logged
-/// and non-fatal (the address may not exist on this host, or the
-/// port may need privilege the process lacks).
+/// and non-fatal (the address may not exist on this host yet, or
+/// the port may need privilege the process lacks).
+///
+/// Binding is convergent, not one-shot: [`tick`] re-runs
+/// [`bind_missing_listeners`] while BGP is enabled, so an address
+/// that becomes kernel-local after startup — containerlab kernel-IP
+/// mirroring applied after deploy, an HA VIP moving to this node,
+/// an interface configured via CLI after boot — gets its listener
+/// without a daemon restart. (One-shot binding at startup left the
+/// EVPN-VXLAN lab with no listener on any router: neighbours stuck
+/// Active, MsgRcvd/MsgSent 0; see
+/// examples/containerlab-evpn-vxlan/CAPTURE-LOG.md Entry 1.)
 pub fn start(rt: &mut Router, io: &Io) {
     let _ = io; // BGP rides on real TCP, not the AF_PACKET dataplane.
+    bind_missing_listeners(rt, Instant::now());
+}
+
+/// Converge the listener set on the configured IPv4 addresses:
+/// bind addresses that have no listener yet, drop listeners whose
+/// address is no longer configured. Failure logging is throttled
+/// to once per minute per address.
+fn bind_missing_listeners(rt: &mut Router, now: Instant) {
     let port = rt.bgp.listen_port;
-    let mut bound: Vec<u32> = Vec::new();
+    let mut desired: Vec<u32> = Vec::new();
     for (ip, _if_index, _mac, _vlan) in rt.own_ipv4s() {
+        if !desired.contains(&ip) {
+            desired.push(ip);
+        }
+    }
+    // Drop listeners for addresses no longer configured.
+    let mut kept: Vec<TcpListener> = Vec::new();
+    for listener in std::mem::take(&mut rt.bgp.listeners) {
+        let local_ip = match listener.local_addr() {
+            Ok(SocketAddr::V4(a)) => Some(u32::from(*a.ip())),
+            _ => None,
+        };
+        match local_ip {
+            Some(ip) if desired.contains(&ip) => kept.push(listener),
+            Some(ip) => rt.log_line(format!(
+                "bgp: listener {}:{} closed (address no longer configured)",
+                format_ip(ip),
+                port
+            )),
+            None => kept.push(listener),
+        }
+    }
+    rt.bgp.listeners = kept;
+    let bound: Vec<u32> = rt
+        .bgp
+        .listeners
+        .iter()
+        .filter_map(|l| match l.local_addr() {
+            Ok(SocketAddr::V4(a)) => Some(u32::from(*a.ip())),
+            _ => None,
+        })
+        .collect();
+    for ip in desired {
         if bound.contains(&ip) {
             continue;
         }
-        bound.push(ip);
         match TcpListener::bind(SocketAddr::new(
             std::net::IpAddr::V4(std::net::Ipv4Addr::from(ip)),
             port,
@@ -1258,19 +1312,39 @@ pub fn start(rt: &mut Router, io: &Io) {
                     ));
                     continue;
                 }
+                rt.bgp.listen_fail_logged.remove(&ip);
                 rt.log_line(format!(
                     "bgp: listening on {}:{}",
                     format_ip(ip),
                     port
                 ));
                 rt.bgp.listeners.push(l);
+                // A newly-bound listener means the address just
+                // became kernel-local (mirroring landed, VIP moved,
+                // interface configured): the underlay may only now
+                // be reachable, so do not leave neighbours sleeping
+                // out a 120 s connect-retry — retry on the next tick.
+                for nb in rt.bgp.neighbours.values_mut() {
+                    if matches!(nb.state, BgpState_::Idle | BgpState_::Active) {
+                        nb.connect_retry_at = Some(now);
+                    }
+                }
             }
             Err(e) => {
-                rt.log_line(format!(
-                    "bgp: cannot listen on {}:{}: {e}",
-                    format_ip(ip),
-                    port
-                ));
+                let log_due = rt
+                    .bgp
+                    .listen_fail_logged
+                    .get(&ip)
+                    .map(|t| now.duration_since(*t) >= Duration::from_secs(60))
+                    .unwrap_or(true);
+                if log_due {
+                    rt.bgp.listen_fail_logged.insert(ip, now);
+                    rt.log_line(format!(
+                        "bgp: cannot listen on {}:{}: {e} (will retry)",
+                        format_ip(ip),
+                        port
+                    ));
+                }
             }
         }
     }
@@ -1718,6 +1792,13 @@ fn accept_pending(rt: &mut Router, conns: &mut HashMap<u32, Vec<BgpConn>>) {
 /// `Instant::now()`.
 pub fn tick(rt: &mut Router, io: &Io, now: Instant) {
     let _ = io; // TCP transport needs no dataplane I/O.
+    // Convergent listener binding: addresses that became
+    // kernel-local (or were configured) after startup get their
+    // listener here; disable() clears listeners and enabled=false
+    // keeps them cleared.
+    if rt.bgp.enabled {
+        bind_missing_listeners(rt, now);
+    }
     let mut conns = std::mem::take(&mut rt.bgp.conns);
     accept_pending(rt, &mut conns);
 
@@ -3024,8 +3105,9 @@ pub fn add_neighbour(rt: &mut Router, ip: u32, remote_as: u32) {
     }
 }
 
-/// Enable the BGP process (the daemon calls [`start`] afterwards to
-/// bind the listeners).
+/// Enable the BGP process. Listeners bind convergently from
+/// [`tick`] while enabled (and once at daemon startup via
+/// [`start`]), so enabling via CLI after boot needs no restart.
 pub fn enable(rt: &mut Router) {
     rt.bgp.enabled = true;
 }
@@ -3846,6 +3928,77 @@ mod tests {
                 .iter()
                 .any(|r| r.protocol == "B"),
             "disable must withdraw all B routes"
+        );
+    }
+
+    #[test]
+    fn listener_binds_convergently_when_address_appears_after_start() {
+        // Regression (EVPN-VXLAN lab, 2026-12-09): start() ran once
+        // at daemon startup, before containerlab kernel-IP mirroring
+        // made the configured addresses kernel-local. Every bind
+        // failed EADDRNOTAVAIL and was never retried, so no router
+        // ever listened on 179 and neighbours stuck Active with
+        // MsgRcvd/MsgSent 0. tick() must converge the listener set.
+        let mut a = Router::with_test_ports(Flavour::Iosxe, 1).test_with_bgp_port(17931);
+        a.interfaces[0].admin_up = true;
+        a.interfaces[0].link_up = true;
+        // TEST-NET-1: configured but not kernel-local (pre-mirroring).
+        a.interfaces[0].ipv4 = Some((ip("192.0.2.2"), 31));
+        a.rebuild_connected();
+        a.bgp.local_as = 65011;
+        a.bgp.enabled = true;
+        add_neighbour(&mut a, ip("192.0.2.3"), 65001);
+        let io = Io::capture();
+        start(&mut a, &io);
+        assert!(
+            a.bgp.listeners.is_empty(),
+            "non-local address must not bind at start"
+        );
+        // Neighbour is Active, sleeping out a long connect-retry.
+        let far_future = Instant::now() + Duration::from_secs(3600);
+        {
+            let nb = a.bgp.neighbours.get_mut(&ip("192.0.2.3")).unwrap();
+            nb.state = BgpState_::Active;
+            nb.connect_retry_at = Some(far_future);
+        }
+        // Mirroring lands / address becomes kernel-local.
+        a.interfaces[0].ipv4 = Some((ip("127.0.0.1"), 8));
+        a.rebuild_connected();
+        let now = Instant::now();
+        tick(&mut a, &io, now);
+        assert_eq!(
+            a.bgp.listeners.len(),
+            1,
+            "tick must bind the newly-local address"
+        );
+        // The wake makes the neighbour attempt in this same tick;
+        // the attempt fails (TEST-NET peer) and reschedules to
+        // now+retry — far earlier than the hour it was sleeping.
+        assert!(
+            a.bgp.neighbours[&ip("192.0.2.3")]
+                .connect_retry_at
+                .map(|t| t < far_future)
+                .unwrap_or(false),
+            "newly-bound listener must wake Active neighbours immediately"
+        );
+        // Address removed from config: listener is dropped.
+        a.interfaces[0].ipv4 = None;
+        a.rebuild_connected();
+        tick(&mut a, &io, Instant::now());
+        assert!(
+            a.bgp.listeners.is_empty(),
+            "tick must drop listeners for unconfigured addresses"
+        );
+        // disable() + tick must not resurrect listeners.
+        a.interfaces[0].ipv4 = Some((ip("127.0.0.1"), 8));
+        a.rebuild_connected();
+        tick(&mut a, &io, Instant::now());
+        assert_eq!(a.bgp.listeners.len(), 1);
+        disable(&mut a);
+        tick(&mut a, &io, Instant::now());
+        assert!(
+            a.bgp.listeners.is_empty(),
+            "disabled BGP must stay unbound across ticks"
         );
     }
 

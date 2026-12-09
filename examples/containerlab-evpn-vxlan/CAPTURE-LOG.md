@@ -46,9 +46,24 @@ First attempt blocked: no tcpdump inside the router containers
 same day: tcpdump + iputils-ping added to both router Dockerfiles
 (standing capture rule — device images carry capture tooling), and
 `test-evpn-vxlan.sh --setup-only` added so mirroring can be applied
-without grinding through cascading stage FAILs. Re-capture after
-redeploy; pcap paths `lab-state/capture-switch{1,2}-eth1.pcap` on
-the host.
+without grinding through cascading stage FAILs. Committed 5a6832b,
+redeployed, setup-only all PASS.
+
+Capture after redeploy (45 s each end, filter
+`arp or port 179 or icmp`, pcaps
+`lab-state/capture-switch{1,2}-eth1.pcap` on the host, 24 bytes =
+header only): **complete silence at both ends** — 0 packets
+captured, 0 received by filter, 0 dropped. No ARP, no SYN, no RST,
+no ICMP. Meanwhile kernel ping switch1 -> 172.16.1.1 works
+(0.05 ms, 0% loss), so kernel IP/ARP/ICMP over eth1 is fully
+functional, and `ss` still shows no TCP/179 sockets.
+
+Silence is consistent with the audit hypothesis (below): connect
+attempts live <=200 ms once per 120 s retry, so two sequential
+45 s windows can both miss the SYN/RST instant; with no listener
+anywhere, no inbound SYN ever arrives; ARP was already resolved
+by the diagnostic ping before capture started. A >130 s capture
+plus console `show logging` are the decisive confirmations.
 
 Kernel diagnostics captured instead (docker exec, lab left running):
 
@@ -76,17 +91,78 @@ capture next.
 
 ### How the root cause was found
 
-In progress: kernel diagnostics eliminated mirroring/ARP/caps;
-ss showed no socket, moving suspicion into the daemon's BGP
-connect/listen gating. Capture + code audit to confirm.
+1. Kernel diagnostics eliminated mirroring/ARP/caps (above); `ss`
+   showed no TCP/179 socket, moving suspicion into the daemon.
+2. Code audit of the BGP start/connect path (bgp.rs, lib.rs):
+   - `bgp::start` is called exactly once, at daemon startup right
+     after boot-config load (lib.rs:506,528) — the only call site.
+   - It binds one TcpListener per configured IPv4 address
+     (bgp.rs:1239-1273, addresses from model.rs own_ipv4s), e.g.
+     172.16.1.0:179 and 10.0.0.2:179. Failure is logged, non-fatal.
+   - In the container those addresses are not kernel-local yet —
+     mirroring happens later (Stage 0) — so every bind fails with
+     EADDRNOTAVAIL ("Cannot assign requested address", os error 99).
+   - Nothing ever re-binds: the periodic thread retries AF_PACKET
+     attach/link poll but never bgp::start; CLI `router bgp` /
+     neighbour config never call it either.
+   - With no listener on any router, outbound connects (source-bind
+     succeeds after mirroring) get RST from the peer kernel,
+     ECONNREFUSED, FSM -> Active, retry every 120 s
+     (BGP_CONNECT_RETRY_SECS), connect timeout 200 ms. OPEN is only
+     queued after TCP success, so MsgSent stays 0. An `ss` snapshot
+     essentially never catches a <=200 ms attempt per 120 s — the
+     missing LISTEN socket is the real tell.
+   - Sandbox tests never caught it: neighbour addresses were
+     127.0.0.1/127.0.0.2 (kernel-local before start()), start()
+     called after full manual config, unprivileged test port,
+     1 s retry, manual ticks. Same code, fatal ordering difference.
+3. Wire confirmation (2026-12-09 13:21-13:25 IST, lab left
+   running): console `show logging` on switch1 shows exactly the
+   predicted sequence —
+   ```
+   bgp: cannot listen on 172.16.1.0:179: Cannot assign requested address (os error 99)
+   bgp: cannot listen on 10.0.0.2:179: Cannot assign requested address (os error 99)
+   bgp: connect to 172.16.1.1 failed: Cannot assign requested address (os error 99)
+   link state changed, rebuilding connected routes
+   bgp: connect to 172.16.1.1 failed: Connection refused (os error 111)  x3
+   ```
+   The error-99 -> error-111 transition timestamps the Stage 0
+   mirroring: before it, even the source bind failed; after it,
+   connects reach the peer and are refused.
+   A 150 s capture on switch1 eth1 (`arp or port 179`,
+   lab-state/capture-switch1-eth1-retry.pcap, 576 bytes, 8
+   packets) caught one retry burst: BOTH ends SYN to the other's
+   :179 ~34 ms apart (172.16.1.1:35227 -> 172.16.1.0:179 and
+   172.16.1.0:47591 -> 172.16.1.1:179), BOTH answered instantly
+   with RST — neither side has a listener. ARP who-has/is-at
+   both ways healthy 5 s later. One burst per 120 s window,
+   matching BGP_CONNECT_RETRY_SECS.
 
 ### Root cause
 
-Pending.
+One-shot BGP listener bind at daemon startup, before the configured
+addresses exist in the container kernel, never retried. Startup
+ordering bug — not dataplane, privilege, ARP, or FSM.
 
 ### How it was solved
 
-Pending.
+Implemented in router-core bgp.rs: listener binding is convergent.
+`bind_missing_listeners()` computes the desired address set from
+the config model, drops listeners whose address is no longer
+configured, and binds missing ones with failure logging throttled
+to once per minute per address. `start()` calls it once at daemon
+startup (as before); `tick()` re-runs it every second while BGP is
+enabled, so addresses that become kernel-local after startup
+(mirroring, HA VIP move, CLI-configured interface) get listeners
+without a restart, and `disable()` stays unbound across ticks.
+A newly-bound listener also wakes Idle/Active neighbours
+immediately instead of leaving them in the 120 s connect-retry.
+Specific-address bind semantics kept; no 0.0.0.0 fallback.
+Regression test
+`listener_binds_convergently_when_address_appears_after_start`
+reproduces the lab sequence. Full router suite 1,155/0, clippy 0
+(before the neighbour-wake addition; re-run pending at write
+time).
 
 ### Verification capture
 
