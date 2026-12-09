@@ -153,21 +153,14 @@ pub fn send_vxlan(rt: &mut Router, io: &Io, vni: u32, dst_vtep: u32, inner: &[u8
     let Some(src) = rt.vxlan.source_ip else {
         return false;
     };
-    let Some(route) = rt.rib.lookup(dst_vtep, "default") else {
+    // Recursive next-hop resolution: the VTEP route's next-hop may
+    // itself be remote (multihop eBGP loopback); resolve through
+    // the underlay to a connected next-hop before ARP (Entry 5).
+    let Some((next_hop, out_if)) = forward::resolve_egress(rt, dst_vtep, "default") else {
         if let Some(v) = rt.vxlan.vnis.get_mut(&vni) {
             v.counters.no_route_drops += 1;
         }
         return false;
-    };
-    let next_hop = route.next_hop.unwrap_or(dst_vtep);
-    let out_if = match route.out_if.or_else(|| forward::egress_if_for(rt, next_hop)) {
-        Some(p) => p,
-        None => {
-            if let Some(v) = rt.vxlan.vnis.get_mut(&vni) {
-                v.counters.no_route_drops += 1;
-            }
-            return false;
-        }
     };
     let (mtu, src_mac, oper) = match rt.interface(out_if) {
         Some(i) => (i.mtu, i.mac, i.oper_up()),

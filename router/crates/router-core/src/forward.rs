@@ -81,6 +81,31 @@ pub fn egress_if_for(rt: &Router, nh: u32) -> Option<usize> {
     None
 }
 
+/// Recursively resolve `dst` through the RIB to a directly
+/// connected next-hop and egress interface. A route whose
+/// next-hop is itself remote (e.g. a loopback learned over a
+/// multihop eBGP session, next-hop = the loopback) must be
+/// resolved through the underlay route; ARP-ing for the remote
+/// next-hop on the local link never answers (EVPN lab Entry 5).
+/// Returns `(connected_next_hop, out_if)`.
+pub fn resolve_egress(rt: &Router, dst: u32, vrf: &str) -> Option<(u32, usize)> {
+    let mut target = dst;
+    for _ in 0..8 {
+        let route = rt.rib.lookup(target, vrf)?;
+        let next_hop = route.next_hop.unwrap_or(target);
+        if let Some(out_if) = egress_if_for(rt, next_hop) {
+            return Some((next_hop, out_if));
+        }
+        if next_hop == target {
+            // Interface route (next-hop = destination itself):
+            // ARP for the destination on that interface.
+            return route.out_if.map(|out_if| (target, out_if));
+        }
+        target = next_hop;
+    }
+    None
+}
+
 /// Fragment an IPv4 packet to fit `mtu` (RFC 791 §"Fragmentation").
 /// Returns one or more fragments; each carries the same identification,
 /// the MF flag except on the last, and offsets in 8-byte units. The
@@ -507,7 +532,16 @@ pub fn forward_ipv4_bytes_ex(
     }
 
     // ---- ARP resolution -------------------------------------------------
-    let next_hop = route.next_hop.unwrap_or(ip3.dst);
+    // Recursive next-hop resolution: a remote next-hop (multihop
+    // eBGP loopback) resolves through the underlay route to a
+    // connected next-hop; ARP-ing for the remote address on the
+    // local link never answers (EVPN lab Entry 5).
+    let next_hop = match route.next_hop {
+        Some(nh) if egress_if_for(rt, nh).is_none() => {
+            resolve_egress(rt, nh, vrf).map(|(h, _)| h).unwrap_or(nh)
+        }
+        other => other.unwrap_or(ip3.dst),
+    };
     let nh_mac = match rt.arp.lookup(next_hop, now) {
         Some(m) => m,
         None => {

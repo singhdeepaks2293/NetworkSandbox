@@ -401,4 +401,68 @@ present in the flood list.
 
 ### Verification capture
 
+2026-12-09 14:51-15:03 IST, e9aa304 redeploy, capture
+lab-state/capture-switch1-eth1-verify4.pcap (32,768 B):
+ARP request/reply single identity (aa:c1:ab:08:7a:ca /
+aa:c1:ab:d5:14:30), no 02: derived-MAC replies; 81 VXLAN
+packets. Stage 3: session Established both sides stable,
+flood lists populated with peer VTEP, EVPN MAC tables PASS,
+no-arp-drops 0. Entry 4 closed; residual EVPN ping failure
+continues as Entry 5.
+
+---
+
+## Entry 5 — 2026-12-09 — EVPN state correct, host pings still fail
+
+### Symptom
+
+After Entry 4 fixes (e9aa304): stages 0/1/2/MTU ALL PASS;
+stage 3 session Established both VTEPs (stable 5+ min),
+flood evpn [10.0.0.3]/[10.0.0.2] populated, EVPN-learned
+MAC tables PASS, no-arp-drops 0, single MAC identity in
+capture (verify4, 81 VXLAN packets). Yet EVPN host pings
+fail: host1->host2, host2->host1, host4->host5.
+Anomaly: switch3 EVPN entry for host1 (10.10.1.11) carries
+MAC aa:c1:ab:f1:7f:a5, but host1's real MAC is
+aa:c1:ab:8f:9a:4b (switch1 dynamic entry + inner ARP src).
+Tenant-2 MACs match on both sides and still fail, so the
+wrong MAC is not the whole story.
+
+### Capture evidence
+
+2026-12-09 15:04-15:08 IST four-point capture
+(capture-e5-sw{1eth1,1eth4,3eth1,3eth2}.pcap): host4 ARP
+enters switch1 eth4; switch1 eth1 emits ONLY ARP
+who-has 10.0.0.3 tell 172.16.1.0 once per ping, unanswered,
+zero UDP/4789; switch3 sees nothing; host5 port silent.
+Counter deltas: switch1 encap +0, no-arp-drops +5/+3.
+
+### How the root cause was found
+
+Capture death point = switch1 VXLAN egress next-hop
+resolution. Audit had cleared Evpn-mode forwarding/decap
+(mode-independent, trust satisfied); egress ARP target was
+the remote VTEP loopback itself.
+
+### Root cause
+
+No recursive next-hop resolution. Once the EVPN session is
+up, the route to the peer VTEP loopback can carry
+next-hop = the loopback itself (multihop eBGP); send_vxlan
+ARP-ed for 10.0.0.3 on the underlay link, which nobody
+answers. Static stages worked because the underlay-learned
+route's next-hop was connected (172.16.1.1). Same defect in
+forward.rs ARP resolution. (RX-thread ENOBUFS death found
+in audit is a separate real bug, fixed alongside: transient
+RX errors continue, fatal detach allows re-attach, 4 MiB
+receive buffer.)
+
+### How it was solved
+
+forward::resolve_egress recursively resolves a destination
+through the RIB to a connected next-hop + egress interface;
+used by bridge::send_vxlan and forward.rs ARP resolution.
+
+### Verification capture
+
 Pending.

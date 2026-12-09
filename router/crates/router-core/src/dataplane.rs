@@ -182,6 +182,21 @@ impl Io {
         }
     }
 
+    /// Detach a port whose RX thread died fatally, so the periodic
+    /// attach_missing re-scan re-attaches it when the interface
+    /// (re)appears. Without this the TX map entry made has_port
+    /// true forever and RX never restarted (EVPN lab Entry 5).
+    fn detach(&self, port: usize) {
+        if let Ok(mut m) = self.tx.lock() {
+            if let Some(fd) = m.remove(&port) {
+                unsafe { libc::close(fd) };
+            }
+        }
+        if let Ok(mut w) = self.warned.lock() {
+            w.remove(&port);
+        }
+    }
+
     fn is_warned(&self, port: usize) -> bool {
         self.warned.lock().map(|w| w.contains(&port)).unwrap_or(false)
     }
@@ -318,6 +333,16 @@ fn open_socket(ifname: &str) -> io::Result<RawFd> {
             &tv as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::timeval>() as libc::socklen_t,
         );
+        // Deep receive queue: jumbo/burst traffic must not overflow
+        // into ENOBUFS frame loss (EVPN lab Entry 5).
+        let rcvbuf: libc::c_int = 4 * 1024 * 1024;
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &rcvbuf as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
     }
 
     let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
@@ -426,6 +451,7 @@ fn rx_loop(rt: Arc<Mutex<Router>>, io: Arc<Io>, port: usize, fd: RawFd, ifname: 
     let mut buf = vec![0u8; 65_536];
     // Aligned control buffer for the PACKET_AUXDATA cmsg (VLAN tag).
     let mut control = [0 as libc::c_long; 16];
+    let mut last_err_log: Option<Instant> = None;
     loop {
         let mut iov = libc::iovec {
             iov_base: buf.as_mut_ptr() as *mut libc::c_void,
@@ -442,10 +468,37 @@ fn rx_loop(rt: Arc<Mutex<Router>>, io: Arc<Io>, port: usize, fd: RawFd, ifname: 
             match err.kind() {
                 io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => continue,
                 _ => {
-                    if let Ok(mut r) = rt.lock() {
-                        r.log_line(format!("dataplane: {} RX error: {}", ifname, err));
+                    // ENOBUFS (receive queue overflow, e.g. jumbo
+                    // burst) and friends are transient: the kernel
+                    // dropped frames, the socket is fine. Breaking
+                    // here killed RX permanently while TX/control
+                    // plane stayed healthy (EVPN lab Entry 5).
+                    // Only a dead fd/interface is fatal, and then
+                    // detach so attach_missing can re-attach.
+                    let fatal = matches!(
+                        err.raw_os_error(),
+                        Some(libc::EBADF) | Some(libc::ENODEV) | Some(libc::EINVAL)
+                    );
+                    let now = Instant::now();
+                    if last_err_log
+                        .map(|t| now.duration_since(t) >= Duration::from_secs(60))
+                        .unwrap_or(true)
+                    {
+                        last_err_log = Some(now);
+                        if let Ok(mut r) = rt.lock() {
+                            r.log_line(format!(
+                                "dataplane: {} RX error: {}{}",
+                                ifname,
+                                err,
+                                if fatal { " (detaching)" } else { " (continuing)" }
+                            ));
+                        }
                     }
-                    break;
+                    if fatal {
+                        io.detach(port);
+                        break;
+                    }
+                    continue;
                 }
             }
         }
