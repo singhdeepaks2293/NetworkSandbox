@@ -1672,10 +1672,15 @@ fn try_connect(
             if let Some(nb) = rt.bgp.neighbours.get_mut(&peer_ip) {
                 nb.state = BgpState_::OpenSent;
                 nb.open_sent = true;
+                // OpenSent: peer OPEN should arrive in seconds.
+                // Cap the wait so connecting to a dying listener
+                // (peer commit rebuild) cannot stick OpenSent for
+                // the full hold time; negotiated hold takes over
+                // once OPEN is processed.
                 nb.hold_deadline = if local_hold == 0 {
                     None
                 } else {
-                    Some(now + Duration::from_secs(local_hold as u64))
+                    Some(now + Duration::from_secs((local_hold as u64).min(30)))
                 };
             }
             rt.log_line(format!("bgp: TCP connected to {}", format_ip(peer_ip)));
@@ -1736,8 +1741,12 @@ fn close_session(
         nb.keepalive_next = None;
         nb.mrai_next = None;
         nb.established_since = None;
+        // Cap like connect failures: a peer restart/commit
+        // rebuild FINs the session and it must re-establish in
+        // seconds, not sleep the full 120 s connect-retry
+        // (DRN-JUN lab Entry 1: Idle beyond the 90 s window).
         nb.connect_retry_at = if schedule_retry {
-            Some(now + Duration::from_secs(retry_secs as u64))
+            Some(now + Duration::from_secs(retry_secs.min(15) as u64))
         } else {
             None
         };

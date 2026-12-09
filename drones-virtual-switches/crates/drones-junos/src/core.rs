@@ -134,9 +134,15 @@ impl CoreEngine {
             }
         }
         router_core::config::load_config(&mut fresh, &self.io, &text);
-        router_core::bgp::start(&mut fresh, &self.io);
         if let Ok(mut guard) = self.rt.lock() {
+            // Swap BEFORE bgp::start: starting first tried to bind
+            // listeners the old Router still held (EADDRINUSE), and
+            // peers connected to the dying listeners (OpenSent
+            // stuck, SYN-ACK retransmits). Dropping the old Router
+            // under the lock closes its conns/listeners, then the
+            // fresh listeners bind cleanly (Entry 1).
             *guard = fresh;
+            router_core::bgp::start(&mut guard, &self.io);
         }
         if self.dataplane {
             dataplane::attach_missing(&self.rt, &self.io);
@@ -356,7 +362,21 @@ pub fn translate(tree: &Node) -> String {
                 if let Some(vlan_id) = &v.vlan_id {
                     out.push_str(&format!("   vlan {}\n", vlan_id));
                     match &so.route_distinguisher {
-                        Some(rd) => out.push_str(&format!("      rd {}\n", rd)),
+                        // Junos RD is per-instance; core EVPN is
+                        // per-VLAN and Type-3 NLRI is {RD, etag,
+                        // originator} with VNI only in PMSI/RT, so
+                        // one RD for all VNIs makes IMET NLRI keys
+                        // collide (10020 overwrote 10010, Entry 1).
+                        // Derive admin:VNI per VNI, as rd auto does.
+                        Some(rd) => {
+                            let admin = rd.rsplit_once(':').map(|(a, _)| a).unwrap_or(rd);
+                            match &v.vni {
+                                Some(vni) => {
+                                    out.push_str(&format!("      rd {}:{}\n", admin, vni))
+                                }
+                                None => out.push_str(&format!("      rd {}\n", rd)),
+                            }
+                        }
                         None => out.push_str("      rd auto\n"),
                     }
                     match &so.vrf_target {
@@ -819,7 +839,7 @@ set protocols bgp group evpn neighbor 10.0.0.3\n";
             "neighbor 10.0.0.3 update-source Loopback0",
             "neighbor 10.0.0.3 ebgp-multihop 2",
             "vlan 10",
-            "rd 10.0.0.2:1",
+            "rd 10.0.0.2:10010",
             "route-target both 65011:10010",
             "network 10.0.0.2/32",
             "address-family l2vpn evpn",
@@ -871,6 +891,33 @@ set protocols bgp group evpn neighbor 10.0.0.3\n";
         assert!(route.contains("10.0.0.2/32"), "{route}");
         let db = show_evpn_database(&engine, &tree);
         assert!(db.contains("VNI 10010"), "{db}");
+    }
+
+    #[test]
+    fn two_vnis_get_distinct_rds_and_imet_routes() {
+        // Regression (Entry 1): one switch-options RD for all VNIs
+        // made Type-3 NLRI keys collide; VNI 10020 overwrote
+        // 10010 and its flood list stayed empty.
+        let tree = tree_from(&format!(
+            "{LAB_SWITCH1}             set interfaces ge-0/0/3 unit 0 family ethernet-switching interface-mode access\n             set interfaces ge-0/0/3 unit 0 family ethernet-switching vlan members v20\n             set vlans v20 vlan-id 20\n             set vlans v20 vxlan vni 10020\n"
+        ));
+        let text = translate(&tree);
+        assert!(text.contains("rd 10.0.0.2:10010"), "{text}");
+        assert!(text.contains("rd 10.0.0.2:10020"), "{text}");
+        let engine = CoreEngine::new(
+            vec!["eth1".into(), "eth2".into(), "eth3".into(), "eth4".into()],
+            false,
+            std::env::temp_dir(),
+        );
+        engine.apply(&tree);
+        engine.with_router(|rt| {
+            let imet: Vec<_> = router_core::evpn::desired_originated(rt)
+                .into_iter()
+                .filter(|r| r.pmsi.is_some()) // Type 3 IMET carries PMSI
+                .collect();
+            assert_eq!(imet.len(), 2, "one IMET per VNI");
+            assert_ne!(imet[0].key(), imet[1].key(), "IMET NLRI keys must differ");
+        });
     }
 
     #[test]
