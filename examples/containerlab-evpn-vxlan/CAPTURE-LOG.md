@@ -465,4 +465,11 @@ used by bridge::send_vxlan and forward.rs ARP resolution.
 
 ### Verification capture
 
-Pending.
+2026-12-09 15:50-16:03 IST, e0b0200 redeploy, capture
+lab-state/capture-switch1-eth1-verify5c.pcap: 88 VXLAN
+packets, zero who-has 10.0.0.x ARP. All stages PASS
+including EVPN host pings both tenants/directions; sessions
+stable, no flap; flood lists populated; no-route/no-arp
+drops 0. Single FAIL was flood-list assert timing (empty at
+check, populated post-run) — script now polls that assert.
+Entry 5 closed pending one clean ALL CHECKS PASSED run.

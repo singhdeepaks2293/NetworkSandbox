@@ -326,6 +326,26 @@ host_mac_pattern() { # host -> regex matching colon or dotted MAC form
 # Pass if any of the show commands' output matches the pattern.
 # (MAC/EVPN show syntax differs per flavour and is still settling;
 # try the plausible forms instead of pinning one.)
+wait_show_contains() { # port pattern label cmd... (poll: state may lag session Established)
+    local port=$1 pattern=$2 label=$3; shift 3
+    local i cmd out=""
+    for i in $(seq 1 30); do
+        out=""
+        for cmd in "$@"; do
+            out="$out
+$(console "$port" show "$cmd" 2>/dev/null)"
+        done
+        if echo "$out" | grep -qiE "$pattern"; then
+            pass "$label"
+            return 0
+        fi
+        sleep 2
+    done
+    fail "$label (pattern '$pattern' not in: $* after 60s)"
+    echo "$out" | sed 's/^/    /' | head -40
+    return 1
+}
+
 show_any_contains() { # port pattern label cmd...
     local port=$1 pattern=$2 label=$3; shift 3
     local cmd out=""
@@ -440,10 +460,10 @@ show_any_contains $SW3_PORT "10010|10020" \
     "show bgp l2vpn evpn" "show ip bgp l2vpn evpn"
 # Flood list must actually contain the peer VTEP (a bare
 # "flood evpn []" once passed on the word evpn -- Entry 4).
-show_any_contains $SW1_PORT "flood evpn \[[^]]*10\.0\.0\.3" \
+wait_show_contains $SW1_PORT "flood evpn \[[^]]*10\.0\.0\.3" \
     "switch1 VXLAN flood list EVPN-driven (peer 10.0.0.3 present)" \
     "show vxlan vni"
-show_any_contains $SW3_PORT "10\.0\.0\.2" \
+wait_show_contains $SW3_PORT "10\.0\.0\.2" \
     "switch3 NVE peer now EVPN-driven (peer 10.0.0.2 present)" \
     "show nve peers" "show nve vni"
 
