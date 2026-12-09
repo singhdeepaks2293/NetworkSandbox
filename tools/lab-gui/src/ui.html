@@ -119,7 +119,7 @@ let activeTermKey = null;
 /* ------------------------------------------------------------ layout */
 function loadPositions(lab) {
   try {
-    const raw = localStorage.getItem("lab-gui-pos2:" + lab.name);
+    const raw = localStorage.getItem("lab-gui-pos3:" + lab.name);
     if (raw) { positions[lab.name] = JSON.parse(raw); return; }
   } catch (e) {}
   // Deterministic layered layout (force layout collapsed nodes
@@ -140,9 +140,10 @@ function loadPositions(lab) {
     const base = peer && pos[peer] ? pos[peer].x : spread(i, hosts.length);
     const k = peer || "_"; perCore[k] = (perCore[k] || 0) + 1;
     const slot = perCore[k] - 1;
+    const dxs = [-0.09, 0.09, 0, -0.09, 0.09];
     pos[h.name] = {
-      x: Math.min(0.92, Math.max(0.09, base + (slot % 2 ? 0.08 : -0.08) * Math.ceil((slot + 1) / 2))),
-      y: slot % 2 ? 0.86 : 0.12,
+      x: Math.min(0.92, Math.max(0.09, base + dxs[slot % dxs.length])),
+      y: slot < 2 ? 0.12 : 0.86,
     };
   });
   if (!core.length) lab.nodes.forEach((n, i) =>
@@ -150,7 +151,7 @@ function loadPositions(lab) {
   positions[lab.name] = pos;
 }
 function savePositions() {
-  try { localStorage.setItem("lab-gui-pos2:" + currentLab.name,
+  try { localStorage.setItem("lab-gui-pos3:" + currentLab.name,
     JSON.stringify(positions[currentLab.name])); } catch (e) {}
 }
 
@@ -316,7 +317,7 @@ class Term {
     this.kbd.addEventListener("paste", (ev) => {
       ev.preventDefault();
       const t = (ev.clipboardData || window.clipboardData).getData("text");
-      if (t) this.send(t.replace(/\r?\n/g, "\r"));
+      if (t) { this.write(t); this.send(t.replace(/\r\n/g, "\n").replace(/\r/g, "\n")); }
     });
     this.tab = document.createElement("div");
     this.tab.className = "termtab";
@@ -364,7 +365,7 @@ class Term {
     if (ev.ctrlKey && !ev.altKey && !ev.metaKey) {
       if (k.length === 1) out = String.fromCharCode(k.toUpperCase().charCodeAt(0) & 0x1f);
       if (k === "v" || k === "V") return; // let paste event fire
-    } else if (k === "Enter") out = "\r";
+    } else if (k === "Enter") out = "\r\n";
     else if (k === "Backspace") out = "\x7f";
     else if (k === "Tab") out = "\t";
     else if (k === "Escape") out = "\x1b";
@@ -376,7 +377,13 @@ class Term {
     else if (k === "End") out = "\x1b[F";
     else if (k === "Delete") out = "\x1b[3~";
     else if (k.length === 1) out = k;
-    if (out !== null) { ev.preventDefault(); this.send(out); }
+    if (out !== null) {
+      ev.preventDefault();
+      if (k === "Enter") this.write("\r\n");
+      else if (k === "Backspace") this.write("\b \b");
+      else if (k.length === 1 && !ev.ctrlKey) this.write(k);
+      this.send(out);
+    }
   }
   /* Minimal emulator: \r \n \b \t, ANSI CSI/OSC stripped,
      @@PROMPT@@ console marker hidden (may split across chunks). */
@@ -518,7 +525,7 @@ async function boot() {
 }
 $("relayout").onclick = () => {
   if (!currentLab) return;
-  try { localStorage.removeItem("lab-gui-pos2:" + currentLab.name); } catch (e) {}
+  try { localStorage.removeItem("lab-gui-pos3:" + currentLab.name); } catch (e) {}
   delete positions[currentLab.name];
   loadPositions(currentLab);
   render();
