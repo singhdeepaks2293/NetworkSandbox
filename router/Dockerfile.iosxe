@@ -3,8 +3,10 @@
 # binary. No secrets are baked in: the startup-config lives in the
 # /data volume, created on first boot.
 #
-# UNVERIFIED: no Docker is available in the sandbox, so this image
-# has never been built or run — see README.md.
+# First built and run on the lab host 2026-12-09 (EVPN-VXLAN
+# containerlab lab). tcpdump + ping are in the runtime image on
+# purpose: standing rule is packet capture for every protocol/
+# feature test, from inside the device container.
 FROM rust:1.100-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -13,7 +15,7 @@ RUN cargo build --release --bin router-iosxe
 
 FROM debian:bookworm-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates iproute2 \
+ && apt-get install -y --no-install-recommends ca-certificates iproute2 tcpdump iputils-ping \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /src/target/release/router-iosxe /usr/local/bin/router-iosxe
 RUN mkdir -p /data /run/router

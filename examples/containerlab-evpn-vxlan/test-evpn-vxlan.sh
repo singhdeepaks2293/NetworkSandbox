@@ -27,6 +27,8 @@
 # containerlab there). Run on the Fedora host after ./start-lab.sh
 # (which deploys), or directly if the lab is already deployed.
 # VERBOSE=1 prints full console transcripts.
+# --setup-only runs Stage 0 (kernel mirroring + host addressing)
+# and exits, leaving the lab up for packet capture / inspection.
 set -u
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -236,6 +238,15 @@ if dexec host1 ping -M do -c 1 -W 1 127.0.0.1 >/dev/null 2>&1; then
 else
     PING_DF=""
     echo "WARN: busybox ping has no -M do; MTU fail-assertions may fragment and pass instead"
+fi
+
+# Setup-only: Stage 0 done, leave the lab up for packet capture /
+# manual inspection (standing rule: capture to study any failure).
+if [ "${1:-}" = "--setup-only" ]; then
+    echo
+    echo "Setup-only: kernel mirroring + host addressing done; lab left up."
+    echo "Consoles: telnet 127.0.0.1 2231 (switch1), 2232 (switch2), 2233 (switch3)"
+    exit $FAILED
 fi
 
 # ---------------------------------------------------------------------------
