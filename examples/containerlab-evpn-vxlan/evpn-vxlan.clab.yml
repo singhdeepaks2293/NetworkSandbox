@@ -3,9 +3,15 @@ name: evpn-vxlan
 # EVPN-VXLAN lab mirroring the PacketSwitch article
 # (packetswitch.co.uk/evpn-vxlan-introduction), built on the
 # NetworkSandbox router images (router/Dockerfile.eos / Dockerfile.iosxe).
-# NOT run in the sandbox where this was written (no Docker / containerlab
-# there, raw sockets denied) -- deploy + test are owed on the Fedora
-# host. See README.md in this folder.
+# See README.md in this folder.
+#
+# Nodes run privileged: true -- the routers need NET_RAW (AF_PACKET
+# dataplane) + NET_ADMIN, hosts need NET_ADMIN (addressing/MTU).
+# containerlab 0.57 has no cap-add node field (added in later
+# releases; 0.57 rejects it at parse time -- hit on first host deploy
+# 2026-12-09), so privileged is the portable way to grant the caps.
+# On a newer containerlab this could go back to cap-add NET_ADMIN /
+# NET_RAW for least privilege.
 #
 #   host1 10.10.1.11 --vlan10--\                       /--vlan10/110-- host2 10.10.1.12
 #   host3 10.10.1.13 --vlan10-- switch1 == switch2 == switch3
@@ -54,9 +60,7 @@ topology:
       cmd: daemon --tcp 2200 --config /data/eos-router-1/startup-config --hostname switch1 --ports eth1,eth2,eth3,eth4
       binds:
         - lab-state/switch1/startup-config:/data/eos-router-1/startup-config
-      cap-add:
-        - NET_ADMIN
-        - NET_RAW
+      privileged: true
       sysctls:
         net.ipv4.ip_forward: 0
         net.ipv4.conf.all.arp_ignore: 1
@@ -71,9 +75,7 @@ topology:
       cmd: daemon --tcp 2200 --config /data/eos-router-1/startup-config --hostname switch2 --ports eth1,eth2
       binds:
         - lab-state/switch2/startup-config:/data/eos-router-1/startup-config
-      cap-add:
-        - NET_ADMIN
-        - NET_RAW
+      privileged: true
       sysctls:
         net.ipv4.ip_forward: 0
         net.ipv4.conf.all.arp_ignore: 1
@@ -88,9 +90,7 @@ topology:
       cmd: daemon --tcp 2201 --config /data/iosxe-router-1/startup-config --hostname switch3 --ports eth1,eth2,eth3
       binds:
         - lab-state/switch3/startup-config:/data/iosxe-router-1/startup-config
-      cap-add:
-        - NET_ADMIN
-        - NET_RAW
+      privileged: true
       sysctls:
         net.ipv4.ip_forward: 0
         net.ipv4.conf.all.arp_ignore: 1
@@ -103,36 +103,31 @@ topology:
       kind: linux
       image: alpine:3.19
       cmd: sleep infinity
-      cap-add:
-        - NET_ADMIN
+      privileged: true
 
     host2:
       kind: linux
       image: alpine:3.19
       cmd: sleep infinity
-      cap-add:
-        - NET_ADMIN
+      privileged: true
 
     host3:
       kind: linux
       image: alpine:3.19
       cmd: sleep infinity
-      cap-add:
-        - NET_ADMIN
+      privileged: true
 
     host4:
       kind: linux
       image: alpine:3.19
       cmd: sleep infinity
-      cap-add:
-        - NET_ADMIN
+      privileged: true
 
     host5:
       kind: linux
       image: alpine:3.19
       cmd: sleep infinity
-      cap-add:
-        - NET_ADMIN
+      privileged: true
 
   links:
     - endpoints: ["switch1:eth1", "switch2:eth1"]
