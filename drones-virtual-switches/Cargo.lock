@@ -383,6 +383,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "drones-junos"
+version = "1.0.0"
+dependencies = [
+ "drones-core",
+ "rand_core",
+ "russh",
+ "tokio",
+]
+
+[[package]]
 name = "ecdsa"
 version = "0.16.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"

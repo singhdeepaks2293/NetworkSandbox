@@ -52,6 +52,11 @@ ssh -p 2223 admin@127.0.0.1   # password: droneslab
 ./target/debug/drones-fortigate \
   --data-dir /tmp/drones-lab/fgt
 ssh -p 2224 admin@127.0.0.1   # password: droneslab
+# Terminal 4 — Junos-style router (DRN-JUN), SSH 2227, no SNMP
+./target/debug/drones-junos \
+  --first-boot-config configs/junos-router-1.cfg \
+  --data-dir /tmp/drones-lab/jun
+ssh -p 2227 admin@127.0.0.1   # password: droneslab
 ```
 
 The two routers discover each other through the shared registry directory
@@ -75,37 +80,44 @@ before any real use. A host key is generated on first boot and stored at
 docker compose up --build
 # EOS:   ssh -p 2222 admin@<host-ip>    (password: droneslab)
 # IOS-XE: ssh -p 2223 admin@<host-ip>   (password: droneslab)
+# Junos:  ssh -p 2227 admin@<host-ip>   (password: droneslab)
 # SNMP:  UDP 1161 (EOS), 1162 (IOS-XE) on the host
 docker compose down        # configs persist in the named volume drones-configs
 ```
 
-Services: `eos-router-1`, `iosxe-router-1`, `lab-host` (a plain Linux
+Services: `eos-router-1`, `iosxe-router-1`, `junos-router-1`, `lab-host` (a plain Linux
 container with ssh/ping/python for probing), all on the `drones-mgmt`
 network. First-boot configs are mounted read-only from `configs/`.
-Container ports: SSH 2222/2223, SNMP UDP 161 inside the container (mapped to
-1161/1162 on the host). The containers run as root so SNMP can bind UDP 161 —
-this is a lab appliance, not a hardened image.
+Container ports: SSH 2222/2223/2227, SNMP UDP 161 inside the EOS/IOS-XE
+containers (mapped to 1161/1162 on the host). The containers run as root so
+SNMP can bind UDP 161 — this is a lab appliance, not a hardened image.
 
 ## Ports and environment
 
-| Setting | EOS | IOS-XE | FortiGate (DRN-FGT) | Env var |
-| --- | --- | --- | --- | --- |
-| SSH | 2222 | 2223 | 2224 | `DRONES_SSH_PORT` |
-| SNMP (UDP) | 161 (host 1161) | 161 (host 1162) | — (no agent) | `DRONES_SNMP_PORT` |
-| Data dir | `data-eos` | `data-iosxe` | `~/.drones-fortigate` | `--data-dir` |
-| Registry dir | `<data-dir>/../lab-state` | same | — (unused) | `--registry-dir` |
-| Timer scale | 1.0 (real time) | 1.0 | — (unused) | `DRONES_TIMER_SCALE` |
+| Setting | EOS | IOS-XE | FortiGate (DRN-FGT) | Junos (DRN-JUN) | Env var |
+| --- | --- | --- | --- | --- | --- |
+| SSH | 2222 | 2223 | 2224 | 2227 | `DRONES_SSH_PORT` |
+| SNMP (UDP) | 161 (host 1161) | 161 (host 1162) | — (no agent) | — (no agent) | `DRONES_SNMP_PORT` |
+| Data dir | `data-eos` | `data-iosxe` | `~/.drones-fortigate` | `~/.drones-junos` | `--data-dir` |
+| Registry dir | `<data-dir>/../lab-state` | same | — (unused) | — (unused) | `--registry-dir` |
+| Timer scale | 1.0 (real time) | 1.0 | — (unused) | — (unused) | `DRONES_TIMER_SCALE` |
 
 The firewall is not in `docker-compose.yml` (no compose service yet);
-run it natively as above.
+run it natively as above. The Junos flavour has a compose service
+(`junos-router-1`, SSH 2227) and a crate README with its REAL vs
+NOT IMPLEMENTED list (`crates/drones-junos/README.md`): candidate/active
+commit model, rollback history, operational shows from the active
+config; no BGP sessions or dataplane in v1 (neighbours honestly Idle).
 
 ## Verification
 
 ```bash
-cargo test            # 60 unit tests: 28 router (CLI parsing, error
+cargo test            # 82 unit tests: 32 router core (CLI parsing, error
                       # strings, RIB, OSPF/BGP state machines, persistence
                       # round-trip) + 32 firewall (frame machine, AAA,
                       # policy validation, iprope lookup, persistence)
+                      # + 18 Junos flavour (commit model, rollback,
+                      # candidate isolation, schema validation)
 python3 harness/run.py            # Netmiko harness: 52 checks (golden
                       # diffs, negative tests, config-apply + privilege
                       # tests, write-memory + restart persistence,
@@ -114,6 +126,10 @@ python3 harness/run_fortigate.py  # Netmiko harness for the firewall:
                       # 30 checks (real fortinet connect, read surface,
                       # config round-trip via send_config_set, iprope
                       # lookup, negative tests, backup, persistence)
+python3 harness/run_junos.py      # Netmiko harness for the Junos
+                      # flavour: real juniper_junos connect, candidate
+                      # isolation, send_config_set + commit, rollback,
+                      # persistence across restart
 python3 harness/run.py --update-goldens   # re-capture goldens (only after
                       # a deliberate, reviewed change to `show` output)
 ```

@@ -2,7 +2,8 @@
 #
 #   docker compose up --build
 #
-# Services: eos-router-1 (SSH 2222), iosxe-router-1 (SSH 2223), and one
+# Services: eos-router-1 (SSH 2222), iosxe-router-1 (SSH 2223),
+# junos-router-1 (SSH 2227), and one
 # Linux lab host on the management network for driving the routers.
 # Configs persist in the `drones-configs` named volume (startup-config +
 # SSH host key per router); the shared neighbour registry lives in
@@ -56,6 +57,26 @@ services:
       DRONES_DATA_DIR: /data/iosxe-router-1
       DRONES_REGISTRY_DIR: /lab-state
       DRONES_FIRST_BOOT_CONFIG: /first-boot/iosxe-router-1.cfg
+      DRONES_TIMER_SCALE: "1.0"
+    networks:
+      - drones-mgmt
+
+  junos-router-1:
+    build:
+      context: .
+      dockerfile: Dockerfile.junos
+    container_name: drones-junos-router-1
+    ports:
+      - "2227:2227"
+    volumes:
+      - drones-configs:/data
+      - drones-lab-state:/lab-state
+      - ./configs/junos-router-1.cfg:/first-boot/junos-router-1.cfg:ro
+    environment:
+      DRONES_SSH_PORT: "2227"
+      DRONES_DATA_DIR: /data/junos-router-1
+      DRONES_REGISTRY_DIR: /lab-state
+      DRONES_FIRST_BOOT_CONFIG: /first-boot/junos-router-1.cfg
       DRONES_TIMER_SCALE: "1.0"
     networks:
       - drones-mgmt

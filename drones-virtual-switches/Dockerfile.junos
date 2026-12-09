@@ -1,0 +1,23 @@
+# Drones virtual router — Junos flavour (DRN-JUN)
+# Multi-stage: Rust builder, then a slim Debian runtime with only the binary.
+# No secrets are baked in: the SSH host key and committed configuration
+# (active.conf + rollback history) live in the /data volume, created on
+# first boot. Default lab credentials (admin / droneslab) are seeded by
+# the binary only when no login users are configured; change them for
+# any non-lab use.
+FROM rust:1.100-bookworm AS builder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release --bin drones-junos
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /src/target/release/drones-junos /usr/local/bin/drones-junos
+COPY docker/entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+# SSH (lab). No SNMP agent in v1.
+EXPOSE 2227
+ENTRYPOINT ["/entrypoint.sh", "drones-junos"]

@@ -4,6 +4,7 @@ members = [
     "crates/drones-eos-router",
     "crates/drones-iosxe-router",
     "crates/drones-fortigate",
+    "crates/drones-junos",
 ]
 resolver = "2"
 
