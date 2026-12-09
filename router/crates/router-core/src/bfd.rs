@@ -666,7 +666,9 @@ impl BfdSession {
                     self.set_state(BfdSessionState::Down, BfdDiag::NeighborDown, now);
                 }
                 BfdSessionState::Down => {
-                    self.set_state(BfdSessionState::Down, BfdDiag::NeighborDown, now);
+                    // RFC 5880 6.8.6: Init + remote Down stays Init.
+                    // Going Down here flapped the session Up/Down on
+                    // every packet on the wire (capture 2026-12-10).
                 }
                 BfdSessionState::Init | BfdSessionState::Up => {
                     self.set_state(BfdSessionState::Up, BfdDiag::None, now);
