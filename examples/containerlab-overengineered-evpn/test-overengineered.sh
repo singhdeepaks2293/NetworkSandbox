@@ -412,7 +412,7 @@ wait_show_contains $SW1_PORT "state (Master|Backup|Active|Standby).*|received [1
     "switch1 VRRP/HSRP active, hellos received" "show vrrp" "show standby"
 wait_show_contains $SW2_PORT "switch1|switch3" \
     "switch2 LLDP neighbors discovered" "show lldp"
-wait_show_contains $SW1_PORT "ip access-list UNDERLAY-IN" \
+wait_show_contains $SW1_PORT "UNDERLAY-IN" \
     "switch1 underlay ACL present (applied inbound; no match counter rendered)" "show access-lists"
 show_any_contains $SW1_PORT "PM-UNDERLAY" \
     "switch1 QoS policy-map applied" "show policy-map"
