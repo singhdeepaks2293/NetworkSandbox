@@ -257,6 +257,17 @@ pub fn on_frame(rt: &mut Router, io: &Io, port: usize, data: &[u8], eth: &EthFra
     if is_our_mac(rt, eth.dst) {
         return false;
     }
+    // IPv4 packet to one of our addresses (incl. VARP/HA VIPs):
+    // L3 stack regardless of dst MAC table state. Capture
+    // 2026-12-10: anycast ICMP was bridged/flooded (no-route-drops)
+    // instead of locally delivered.
+    if eth.ethertype == ETHERTYPE_IPV4 {
+        if let Some(ip) = parse_ipv4(eth.payload) {
+            if rt.is_our_ipv4(ip.dst).is_some() {
+                return false;
+            }
+        }
+    }
     // ARP for one of our addresses: flood the segment like a switch,
     // then fall through so the ARP handler also replies.
     let arp_for_us = eth.ethertype == ETHERTYPE_ARP
