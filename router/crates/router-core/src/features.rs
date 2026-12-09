@@ -49,7 +49,7 @@ pub const EOS_ONLY: &[Flavour] = &[Flavour::Eos];
 /// The full feature catalogue (DESIGN.md §3, Phase 1 ids).
 pub static FEATURES: &[FeatureDef] = &[
     FeatureDef { id: "ip-routing", aliases: &["ip_routing"], category: "L3", description: "IPv4/IPv6 routing between interfaces", deps: &[], status: "implemented", flavours: BOTH },
-    FeatureDef { id: "ipv4-routing", aliases: &["ipv4_routing"], category: "L3", description: "IPv4 unicast routing", deps: &["ip-routing", "arp"], status: "implemented", flavours: BOTH },
+    FeatureDef { id: "ipv4-routing", aliases: &["ipv4_routing"], category: "L3", description: "IPv4 unicast routing", deps: &["ip-routing", "arp", "icmp"], status: "implemented", flavours: BOTH },
     FeatureDef { id: "ipv6-routing", aliases: &["ipv6_routing"], category: "L3", description: "IPv6 unicast routing", deps: &["ip-routing", "nd"], status: "implemented", flavours: BOTH },
     FeatureDef { id: "static-routing", aliases: &["static_routing"], category: "L3", description: "Static IPv4/IPv6 routes", deps: &["ip-routing"], status: "implemented", flavours: BOTH },
     FeatureDef { id: "arp", aliases: &[], category: "L3", description: "Address Resolution Protocol (RFC 826)", deps: &[], status: "implemented", flavours: BOTH },
