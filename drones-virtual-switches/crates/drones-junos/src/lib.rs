@@ -7,13 +7,17 @@
 //!
 //! REAL: SSH password auth against configured users, hierarchical
 //! config tree with schema validation, commit/rollback history
-//! (50), persistence as display-set lines, operational shows backed
-//! by the active config (interfaces, routes from connected+static,
-//! BGP neighbours honestly Idle — no BGP sessions are run in v1).
-//! NOT IMPLEMENTED: BGP/OSPF sessions, dataplane forwarding,
-//! NETCONF/REST, SNMP agent. See the crate README for the full list.
+//! (50), persistence as display-set lines. With `--ports` the
+//! committed tree drives a router-core engine (AF_PACKET dataplane,
+//! eBGP, MP-BGP EVPN Type 2/3, VXLAN) — see `core.rs`; operational
+//! shows then render real core state. Without ports, shows render
+//! config-derived state only and BGP neighbours are honestly Idle.
+//! NOT IMPLEMENTED: OSPF sessions, NETCONF/REST, SNMP agent,
+//! hitless commit (commit rebuilds core state; sessions restart).
+//! See the crate README for the full list.
 
 pub mod cli;
+pub mod core;
 pub mod model;
 pub mod server;
 pub mod ssh;

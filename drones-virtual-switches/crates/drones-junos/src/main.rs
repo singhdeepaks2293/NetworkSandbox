@@ -4,6 +4,13 @@
 //!   drones-junos [--host 0.0.0.0] [--port 2227] [--snmp-port 161]
 //!                [--data-dir DIR] [--registry-dir DIR]
 //!                [--first-boot-config FILE]
+//!                [--ports eth1,eth2,eth3,eth4] [--no-dataplane]
+//!                [--console-port 2200]
+//!
+//! With --ports the committed config drives a router-core engine
+//! (dataplane/BGP/EVPN/VXLAN); ge-0/0/N maps to the Nth listed port.
+//! --console-port starts the unauthenticated lab TCP console
+//! (@@PROMPT@@ framing, same as router-core consoles); 0 = off.
 //!
 //! Environment:
 //!   DRONES_SSH_PORT       default SSH port override
@@ -45,11 +52,25 @@ async fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(1.0);
 
+    let ports: Vec<String> = arg_value(&args, "--ports")
+        .map(|v| {
+            v.split(',')
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let dataplane = !args.iter().any(|a| a == "--no-dataplane");
+    let console_port: u16 = arg_value(&args, "--console-port")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     let opts = JunOptions {
         data_dir: data_dir.clone(),
         first_boot_config: first_boot,
         ssh_host: host.clone(),
         ssh_port: port,
+        ports,
+        dataplane,
     };
     let (state, boot_log) = build_state(&opts);
     for line in &boot_log {
@@ -62,6 +83,13 @@ async fn main() {
         port,
         data_dir.display()
     );
+    if console_port != 0 {
+        let console_state = std::sync::Arc::clone(&state);
+        let console_host = host.clone();
+        std::thread::spawn(move || {
+            drones_junos::server::run_console(console_state, &console_host, console_port)
+        });
+    }
     if let Err(e) = drones_junos::ssh::run_ssh_server(state, data_dir, &host, port).await {
         eprintln!("[drones-junos] SSH server failed: {}", e);
         std::process::exit(1);

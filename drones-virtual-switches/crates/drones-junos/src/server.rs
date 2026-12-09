@@ -24,6 +24,11 @@ pub struct JunOptions {
     pub first_boot_config: Option<PathBuf>,
     pub ssh_host: String,
     pub ssh_port: u16,
+    /// Data-plane ports (eth1,eth2,...). Empty = pure-CLI mode,
+    /// no router-core engine.
+    pub ports: Vec<String>,
+    /// AF_PACKET dataplane on (false = engine with timers only).
+    pub dataplane: bool,
 }
 
 pub fn default_data_dir() -> PathBuf {
@@ -168,6 +173,7 @@ pub fn build_state(opts: &JunOptions) -> (Arc<Mutex<JunState>>, Vec<String>) {
             history,
             pending_confirm: None,
             sessions: Vec::new(),
+            engine: None,
         }
     } else if let Some(first_boot) = &opts.first_boot_config {
         match std::fs::read_to_string(first_boot) {
@@ -210,6 +216,96 @@ pub fn build_state(opts: &JunOptions) -> (Arc<Mutex<JunState>>, Vec<String>) {
     };
 
     ensure_admin(&mut state, &mut boot_log);
+    if !opts.ports.is_empty() {
+        let engine =
+            crate::core::CoreEngine::new(opts.ports.clone(), opts.dataplane, opts.data_dir.clone());
+        engine.apply(&state.active);
+        state.engine = Some(engine);
+        boot_log.push(format!(
+            "router-core engine up: ports {} dataplane {}",
+            opts.ports.join(","),
+            if opts.dataplane { "on" } else { "off" }
+        ));
+    }
     save_state(&state);
     (Arc::new(Mutex::new(state)), boot_log)
+}
+
+/// TCP console (telnet-style, `@@PROMPT@@` marker before each prompt,
+/// same framing as the router-core consoles the lab scripts drive).
+/// No login on the console — lab use only, like the EOS/IOS-XE lab
+/// consoles. Session user is the seeded admin name.
+pub fn run_console(state: Arc<Mutex<JunState>>, host: &str, port: u16) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = match std::net::TcpListener::bind((host, port)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!(
+                "[drones-junos] console bind {}:{} failed: {}",
+                host, port, e
+            );
+            return;
+        }
+    };
+    println!("[drones-junos] console on tcp:{}:{}", host, port);
+    for conn in listener.incoming() {
+        let Ok(stream) = conn else { continue };
+        let state = Arc::clone(&state);
+        std::thread::spawn(move || {
+            let _ = stream.set_nodelay(true);
+            let mut reader = BufReader::new(stream);
+            let mut sess = crate::cli::JunSession::new(state, DEFAULT_ADMIN);
+            let banner = format!("{}\n@@PROMPT@@ {}\n", sess.banner(), sess.prompt());
+            if reader.get_mut().write_all(banner.as_bytes()).is_err() {
+                return;
+            }
+            let _ = reader.get_mut().flush();
+            loop {
+                let mut raw = Vec::new();
+                // Read one line, dropping telnet IAC negotiation.
+                let n = {
+                    let mut buf = Vec::new();
+                    match reader.read_until(b'\n', &mut buf) {
+                        Ok(n) => {
+                            let mut i = 0;
+                            while i < buf.len() {
+                                if buf[i] == 0xff {
+                                    i += 3;
+                                } else {
+                                    raw.push(buf[i]);
+                                    i += 1;
+                                }
+                            }
+                            n
+                        }
+                        Err(_) => break,
+                    }
+                };
+                if n == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&raw)
+                    .trim_end_matches(['\r', '\n'])
+                    .to_string();
+                let out = sess.handle_line(&line);
+                let mut response = String::new();
+                if !out.is_empty() {
+                    response.push_str(&out);
+                    response.push('\n');
+                }
+                if sess.closed {
+                    let _ = reader.get_mut().write_all(response.as_bytes());
+                    break;
+                }
+                response.push_str("@@PROMPT@@ ");
+                response.push_str(&sess.prompt());
+                response.push('\n');
+                if reader.get_mut().write_all(response.as_bytes()).is_err() {
+                    break;
+                }
+                let _ = reader.get_mut().flush();
+                let _ = Read::by_ref(&mut reader);
+            }
+        });
+    }
 }

@@ -1,0 +1,31 @@
+# DRN-JUN lab node: Junos-flavour CLI (drones-junos) driving the
+# router-core dataplane/BGP/EVPN/VXLAN engine.
+# Build context is the REPO ROOT (the binary path-depends on
+# router/crates/router-core from drones-virtual-switches):
+#   docker build -f examples/containerlab-evpn-vxlan-junos/Dockerfile.junos \
+#       -t networksandbox-drones-junos:latest .
+# Dockerfile.junos.dockerignore whitelists only the needed trees so
+# the context stays small despite target/ dirs in the checkout.
+# tcpdump + ping + iproute2 in the runtime image on purpose:
+# standing rule is packet capture for every protocol/feature test,
+# from inside the device container.
+FROM rust:1.100-bookworm AS builder
+WORKDIR /src
+COPY drones-virtual-switches/Cargo.toml drones-virtual-switches/Cargo.lock ./drones-virtual-switches/
+COPY drones-virtual-switches/crates ./drones-virtual-switches/crates
+COPY router/Cargo.toml ./router/
+COPY router/crates/router-core ./router/crates/router-core
+COPY router/tests ./router/tests
+RUN cargo build --release --manifest-path drones-virtual-switches/Cargo.toml -p drones-junos
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates iproute2 tcpdump iputils-ping \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /src/drones-virtual-switches/target/release/drones-junos /usr/local/bin/drones-junos
+RUN mkdir -p /data/junos
+# SSH 2227 (admin/droneslab, lab only) + unauthenticated lab console
+# 2200 (@@PROMPT@@ framing). Root so AF_PACKET can open; lab appliance.
+EXPOSE 2200 2227
+ENTRYPOINT ["/usr/local/bin/drones-junos"]
+CMD ["--host", "0.0.0.0", "--port", "2227", "--console-port", "2200", "--data-dir", "/data/junos"]

@@ -231,7 +231,7 @@ impl JunSession {
             }
             "help" => help_operational(),
             "request" | "ping" | "traceroute" => format!(
-                "error: '{}' is not implemented in this build (no dataplane / system request surface)",
+                "error: '{}' is not implemented in this build (no Junos ping/traceroute surface; dataplane forwarding is real)",
                 verb
             ),
             _ => self.syntax_error("syntax error, expecting <command>"),
@@ -537,6 +537,8 @@ const SHOW_CMDS: &[&str] = &[
     "system",
     "cli",
     "vlans",
+    "ethernet-switching",
+    "evpn",
 ];
 
 impl JunSession {
@@ -582,6 +584,12 @@ impl JunSession {
             },
             "cli" => self.show_cli(),
             "vlans" => self.show_vlans(),
+            "ethernet-switching" if rest.first().map(|s| s.as_str()) == Some("table") => {
+                self.show_ethernet_switching_table()
+            }
+            "evpn" if rest.first().map(|s| s.as_str()) == Some("database") => {
+                self.show_evpn_database()
+            }
             _ => return self.syntax_error("syntax error, expecting <command>"),
         };
         apply_pipes(&out, pipes)
@@ -637,6 +645,12 @@ impl JunSession {
     }
 
     fn show_route(&self, args: &[String]) -> String {
+        {
+            let st = self.state.lock().unwrap();
+            if let Some(engine) = &st.engine {
+                return crate::core::show_route(engine, args.first().map(|s| s.as_str()));
+            }
+        }
         let st = self.state.lock().unwrap();
         let mut routes = routes(&st.active);
         if let Some(filter) = args.first() {
@@ -707,6 +721,20 @@ impl JunSession {
     }
 
     fn show_bgp(&self, args: &[String]) -> String {
+        {
+            let st = self.state.lock().unwrap();
+            if let Some(engine) = &st.engine {
+                return match args.first().map(|s| s.as_str()) {
+                    Some("summary") => crate::core::show_bgp_summary(engine, &st.active),
+                    Some("neighbor") => crate::core::show_bgp_neighbor(
+                        engine,
+                        &st.active,
+                        args.get(1).map(|s| s.as_str()),
+                    ),
+                    _ => self.syntax_error("syntax error, expecting <command>"),
+                };
+            }
+        }
         let st = self.state.lock().unwrap();
         let groups = bgp_groups(&st.active);
         match args.first().map(|s| s.as_str()) {
@@ -1029,6 +1057,23 @@ impl JunSession {
             self.screen_length,
             self.screen_width
         )
+    }
+
+    fn show_ethernet_switching_table(&self) -> String {
+        let st = self.state.lock().unwrap();
+        match &st.engine {
+            Some(engine) => crate::core::show_ethernet_switching_table(engine, &st.active),
+            None => "error: ethernet-switching table unavailable (no dataplane engine; start with --ports)".to_string(),
+        }
+    }
+
+    fn show_evpn_database(&self) -> String {
+        let st = self.state.lock().unwrap();
+        match &st.engine {
+            Some(engine) => crate::core::show_evpn_database(engine, &st.active),
+            None => "error: evpn database unavailable (no dataplane engine; start with --ports)"
+                .to_string(),
+        }
     }
 
     fn show_vlans(&self) -> String {

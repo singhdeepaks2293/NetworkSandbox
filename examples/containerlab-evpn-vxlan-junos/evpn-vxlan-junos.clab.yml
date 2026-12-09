@@ -1,0 +1,137 @@
+name: evpn-vxlan-junos
+
+# EVPN-VXLAN lab, DRN-JUN (Junos CLI) variant of
+# examples/containerlab-evpn-vxlan: same topology, AS numbers,
+# loopbacks, underlay /31s, hosts and VNIs, but all three switches
+# run the Drones Junos image (Junos candidate/commit model on top of
+# the same router-core engine the EOS/IOS-XE lab proved). See
+# README.md. Junos has no static-flood VXLAN stage, so stage 1 here
+# is EVPN single-tenant (documented deviation).
+#
+#   host1 10.10.1.11 --vlan10--\                       /--vlan10/110-- host2 10.10.1.12
+#   host3 10.10.1.13 --vlan10-- switch1 == switch2 == switch3
+#   host4 10.10.2.14 --vlan20--/   AS65011   AS65001   AS65012  \--vlan120-- host5 10.10.2.15
+#   loopbacks (VTEPs):       10.0.0.2      10.0.0.1      10.0.0.3
+#   underlay /31s:        172.16.1.0/31        172.16.1.2/31
+#
+# ge-0/0/N maps positionally to eth(N+1); eth0 is management.
+# Boot config: configs/switchN-boot.conf bound read-only at
+# /first-boot.conf, applied only on a fresh data dir;
+# lab-state/switchN (writable, cleared by start-lab.sh each run)
+# holds the persisted active config + rollback history.
+#
+# Consoles (telnet-style, @@PROMPT@@ marker, no login -- lab only):
+#   switch1 2241, switch2 2242, switch3 2243 (container 2200)
+# SSH (admin/droneslab): switch1 2251, switch2 2252, switch3 2253.
+#
+# Management subnet 172.24.22.0/24: distinct from the EOS lab
+# (172.24.20.0/24), drones example (172.24.21.0/24) and the host's
+# NetBox/molecule networks, so both EVPN labs can coexist.
+
+mgmt:
+  network: clab-evpn-vxlan-junos
+  ipv4-subnet: 172.24.22.0/24
+  ipv6-subnet: 2001:172:24:22::/64
+
+topology:
+  nodes:
+    switch1:
+      kind: linux
+      image: networksandbox-drones-junos:latest
+      cmd: --host 0.0.0.0 --port 2227 --console-port 2200 --data-dir /data/junos --first-boot-config /first-boot.conf --ports eth1,eth2,eth3,eth4
+      binds:
+        - lab-state/switch1:/data/junos
+        - configs/switch1-boot.conf:/first-boot.conf:ro
+      cap-add:
+        - NET_ADMIN
+        - NET_RAW
+      sysctls:
+        net.ipv4.ip_forward: 0
+        net.ipv4.conf.all.arp_ignore: 1
+        net.ipv4.conf.all.rp_filter: 0
+        net.ipv6.conf.all.forwarding: 0
+      ports:
+        - 2241:2200
+        - 2251:2227
+
+    switch2:
+      kind: linux
+      image: networksandbox-drones-junos:latest
+      cmd: --host 0.0.0.0 --port 2227 --console-port 2200 --data-dir /data/junos --first-boot-config /first-boot.conf --ports eth1,eth2
+      binds:
+        - lab-state/switch2:/data/junos
+        - configs/switch2-boot.conf:/first-boot.conf:ro
+      cap-add:
+        - NET_ADMIN
+        - NET_RAW
+      sysctls:
+        net.ipv4.ip_forward: 0
+        net.ipv4.conf.all.arp_ignore: 1
+        net.ipv4.conf.all.rp_filter: 0
+        net.ipv6.conf.all.forwarding: 0
+      ports:
+        - 2242:2200
+        - 2252:2227
+
+    switch3:
+      kind: linux
+      image: networksandbox-drones-junos:latest
+      cmd: --host 0.0.0.0 --port 2227 --console-port 2200 --data-dir /data/junos --first-boot-config /first-boot.conf --ports eth1,eth2,eth3
+      binds:
+        - lab-state/switch3:/data/junos
+        - configs/switch3-boot.conf:/first-boot.conf:ro
+      cap-add:
+        - NET_ADMIN
+        - NET_RAW
+      sysctls:
+        net.ipv4.ip_forward: 0
+        net.ipv4.conf.all.arp_ignore: 1
+        net.ipv4.conf.all.rp_filter: 0
+        net.ipv6.conf.all.forwarding: 0
+      ports:
+        - 2243:2200
+        - 2253:2227
+
+    host1:
+      kind: linux
+      image: alpine:3.19
+      cmd: sleep infinity
+      cap-add:
+        - NET_ADMIN
+
+    host2:
+      kind: linux
+      image: alpine:3.19
+      cmd: sleep infinity
+      cap-add:
+        - NET_ADMIN
+
+    host3:
+      kind: linux
+      image: alpine:3.19
+      cmd: sleep infinity
+      cap-add:
+        - NET_ADMIN
+
+    host4:
+      kind: linux
+      image: alpine:3.19
+      cmd: sleep infinity
+      cap-add:
+        - NET_ADMIN
+
+    host5:
+      kind: linux
+      image: alpine:3.19
+      cmd: sleep infinity
+      cap-add:
+        - NET_ADMIN
+
+  links:
+    - endpoints: ["switch1:eth1", "switch2:eth1"]
+    - endpoints: ["switch2:eth2", "switch3:eth1"]
+    - endpoints: ["switch1:eth2", "host1:eth1"]
+    - endpoints: ["switch1:eth3", "host3:eth1"]
+    - endpoints: ["switch3:eth2", "host2:eth1"]
+    - endpoints: ["switch1:eth4", "host4:eth1"]
+    - endpoints: ["switch3:eth3", "host5:eth1"]

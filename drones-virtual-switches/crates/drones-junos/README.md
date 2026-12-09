@@ -58,14 +58,46 @@ never stored or echoed.
   interface-mode|vlan members`
 - `routing-options static route <prefix> next-hop|discard`,
   `router-id`, `autonomous-system`
-- `protocols bgp group <name> type|peer-as|local-address|description`,
-  `neighbor <ip> peer-as|description`
-- `vlans <name> vlan-id|l3-interface|description`
+- `protocols bgp group <name> type|peer-as|local-address|local-as|
+  multihop ttl|family evpn signaling|family inet unicast|export|
+  description`, `neighbor <ip> peer-as|description`
+- `vlans <name> vlan-id|l3-interface|description|vxlan vni`
+- `switch-options vtep-source-interface|route-distinguisher|vrf-target`
+  (`vrf-target auto` = per-VNI derived RT)
+- `protocols evpn encapsulation vxlan`, `extended-vni-list <vni|all>`
+- `policy-options policy-statement <name> term <t> from protocol
+  direct`, `from route-filter <prefix> exact`, `then accept`
+  (minimal export policy; only route-filters under accepting terms
+  become BGP `network` advertisements)
 
 Commit-time cross-checks: BGP peer-as resolvable, external peer-as
 differs from local AS, `vlans l3-interface` exists,
 ethernet-switching vlan members are defined, at least one login
-user with password or root-authentication.
+user with password or root-authentication. EVPN/VXLAN commits
+additionally require `switch-options vtep-source-interface`,
+`route-distinguisher`, `vrf-target` and
+`protocols evpn encapsulation vxlan`; a VLAN with `vxlan vni` needs
+a `vlan-id`; `extended-vni-list` entries must be defined VNIs or
+`all`.
+
+## Dataplane engine (`--ports`, REAL)
+
+With `--ports eth1,eth2,...` the committed tree drives a
+**router-core** engine (the same Rust core as the EOS/IOS-XE
+flavours: AF_PACKET dataplane, eBGP, MP-BGP EVPN Type 2/3, VXLAN
+encap/decap, kernel-MAC adoption). The Junos tree is translated to
+core configuration on every commit (`src/core.rs`); `ge-0/0/N` maps
+to the Nth listed port, `lo0` is the VTEP/router-id loopback.
+`--no-dataplane` runs the engine with timers only (no AF_PACKET).
+`--console-port 2200` adds the unauthenticated lab TCP console
+(`@@PROMPT@@` framing, same as router-core consoles; lab use only).
+
+Honest difference from vendor Junos: **commit is not hitless** —
+applying a commit rebuilds core state, so BGP sessions restart and
+re-converge. Learned state is never carried over or faked.
+
+Lab: `examples/containerlab-evpn-vxlan-junos/` (EVPN/VXLAN, same
+addressing as the EOS/IOS-XE lab).
 
 ## Operational surface (REAL, backed by active config)
 
@@ -73,23 +105,31 @@ user with password or root-authentication.
 `show interfaces <name>[.unit]`, `show route [ip|prefix]` (connected
 Direct/0, Local/0, static Static/5), `show bgp summary`,
 `show bgp neighbor [ip]`, `show configuration [path]`,
-`show system uptime|users|commit`, `show cli`, `show vlans`.
+`show system uptime|users|commit`, `show cli`, `show vlans`,
+`show ethernet-switching table` and `show evpn database` (engine
+mode; honest error without `--ports`). In engine mode
+`show bgp summary|neighbor` and `show route` render real core
+state (FSM state, counters, RIB).
 Pipes: `| match`, `| except`, `| count`, `| last <n>`, `| no-more`,
 `| display set`, `| compare [rollback <n>]`.
 
-Honest state: there is no dataplane and no BGP session machinery in
-v1, so `ge-*` links report Admin up / Link down, `lo0` is up/up,
-BGP neighbours are **Idle** with zero counters (never a fake
-Established), and interface packet counters are zero.
+Honest state without `--ports`: no dataplane, so `ge-*` links
+report Admin up / Link down, `lo0` is up/up, BGP neighbours are
+**Idle** with zero counters (never a fake Established), and
+interface packet counters are zero.
 
 ## NOT IMPLEMENTED (honest errors, never faked)
 
-- BGP/OSPF/IS-IS sessions and route exchange; dataplane forwarding
+- OSPF/IS-IS sessions; BGP beyond eBGP IPv4-unicast + EVPN
+  (no iBGP route reflection, no inet6 BGP family)
+- Hitless commit (see Dataplane engine); ARP suppression, MAC
+  mobility, EVPN Type 1/4, L3 VNI/IRB (core limits, inherited)
+- `ping`/`traceroute` Junos surface (dataplane itself is real)
 - NETCONF / REST / gNMI; SNMP agent (`--snmp-port` accepted, unused)
 - `load`, `save`, `annotate`, `copy`, `insert`, `rename`, `replace`
-- `configure exclusive|private`, `start shell`, `request ...`,
-  `ping`, `traceroute` (no dataplane)
-- apply-groups, policy-options, firewall filters, routing-instances,
+- `configure exclusive|private`, `start shell`, `request ...`
+- apply-groups, policy-options beyond the minimal export form above,
+  firewall filters, routing-instances,
   commit synchronize, rescue config
 - Interactive `plain-text-password` prompting (the SSH line editor
   echoes input; use `encrypted-password`)

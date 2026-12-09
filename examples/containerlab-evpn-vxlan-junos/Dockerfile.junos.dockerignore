@@ -1,0 +1,14 @@
+# Whitelist for the repo-root build context (see Dockerfile.junos).
+# Everything out, then re-include only what the build copies, then
+# re-exclude target/ dirs the crates/** glob would pull back in.
+*
+!drones-virtual-switches/Cargo.toml
+!drones-virtual-switches/Cargo.lock
+!drones-virtual-switches/crates
+!drones-virtual-switches/crates/**
+!router/Cargo.toml
+!router/crates/router-core
+!router/crates/router-core/**
+!router/tests
+!router/tests/**
+**/target

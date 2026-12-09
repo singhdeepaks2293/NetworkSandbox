@@ -33,7 +33,7 @@ pub const DEFAULT_ADMIN: &str = "admin";
 pub const DEFAULT_PASSWORD: &str = "droneslab";
 pub const MAX_ROLLBACKS: usize = 50;
 /// Physical interfaces the virtual chassis presents (seeded in config).
-pub const PHYSICAL_INTERFACES: &[&str] = &["ge-0/0/0", "ge-0/0/1", "ge-0/0/2", "lo0"];
+pub const PHYSICAL_INTERFACES: &[&str] = &["ge-0/0/0", "ge-0/0/1", "ge-0/0/2", "ge-0/0/3", "lo0"];
 
 pub fn now_secs() -> u64 {
     SystemTime::now()
@@ -199,6 +199,9 @@ pub enum Val {
     BgpType,
     IfMode,
     Mtu,
+    Vni,
+    Ttl,
+    VniList,
     Secret,
     Text,
     Tz,
@@ -435,11 +438,129 @@ pub const SCHEMA: &[Pattern] = &[
         Lit("description"),
         V(Val::Text),
     ]),
+    // vlans vxlan (EVPN-VXLAN, Junos MAC-VRF default instance)
+    p(&[
+        Lit("vlans"),
+        Id(Val::Name),
+        Lit("vxlan"),
+        Lit("vni"),
+        V(Val::Vni),
+    ]),
+    // switch-options (EVPN-VXLAN VTEP identity)
+    p(&[
+        Lit("switch-options"),
+        Lit("vtep-source-interface"),
+        V(Val::Text),
+    ]),
+    p(&[
+        Lit("switch-options"),
+        Lit("route-distinguisher"),
+        V(Val::Text),
+    ]),
+    p(&[Lit("switch-options"), Lit("vrf-target"), V(Val::Text)]),
+    // protocols evpn
+    p(&[
+        Lit("protocols"),
+        Lit("evpn"),
+        Lit("encapsulation"),
+        Lit("vxlan"),
+    ]),
+    pm(&[
+        Lit("protocols"),
+        Lit("evpn"),
+        Lit("extended-vni-list"),
+        V(Val::VniList),
+    ]),
+    // protocols bgp group extras
+    p(&[
+        Lit("protocols"),
+        Lit("bgp"),
+        Lit("group"),
+        Id(Val::Name),
+        Lit("local-as"),
+        V(Val::Asn),
+    ]),
+    p(&[
+        Lit("protocols"),
+        Lit("bgp"),
+        Lit("group"),
+        Id(Val::Name),
+        Lit("multihop"),
+        Lit("ttl"),
+        V(Val::Ttl),
+    ]),
+    p(&[
+        Lit("protocols"),
+        Lit("bgp"),
+        Lit("group"),
+        Id(Val::Name),
+        Lit("family"),
+        Lit("evpn"),
+        Lit("signaling"),
+    ]),
+    p(&[
+        Lit("protocols"),
+        Lit("bgp"),
+        Lit("group"),
+        Id(Val::Name),
+        Lit("family"),
+        Lit("inet"),
+        Lit("unicast"),
+    ]),
+    p(&[
+        Lit("protocols"),
+        Lit("bgp"),
+        Lit("group"),
+        Id(Val::Name),
+        Lit("export"),
+        V(Val::Name),
+    ]),
+    // policy-options (minimal: direct route-filter export)
+    p(&[
+        Lit("policy-options"),
+        Lit("policy-statement"),
+        Id(Val::Name),
+        Lit("term"),
+        Id(Val::Name),
+        Lit("from"),
+        Lit("protocol"),
+        Lit("direct"),
+    ]),
+    p(&[
+        Lit("policy-options"),
+        Lit("policy-statement"),
+        Id(Val::Name),
+        Lit("term"),
+        Id(Val::Name),
+        Lit("from"),
+        Lit("route-filter"),
+        Id(Val::Cidr),
+        Lit("exact"),
+    ]),
+    p(&[
+        Lit("policy-options"),
+        Lit("policy-statement"),
+        Id(Val::Name),
+        Lit("term"),
+        Id(Val::Name),
+        Lit("then"),
+        Lit("accept"),
+    ]),
 ];
 
 /// Statements rendered as `keyword identifier {` (identifier collapsed
 /// into the header line).
-const ID_STATEMENTS: &[&str] = &["unit", "group", "neighbor", "user", "route", "family"];
+const ID_STATEMENTS: &[&str] = &[
+    "unit",
+    "group",
+    "neighbor",
+    "user",
+    "route",
+    "family",
+    "policy-statement",
+    "term",
+    "route-filter",
+];
 
 pub fn validate_value(kind: Val, value: &str) -> Result<(), String> {
     let bad = |what: &str| Err(format!("invalid {}: '{}'", what, value));
@@ -510,6 +631,21 @@ pub fn validate_value(kind: Val, value: &str) -> Result<(), String> {
             "access" | "trunk" => Ok(()),
             _ => bad("interface-mode"),
         },
+        Val::Vni => match value.parse::<u32>() {
+            Ok(n) if (1..=16_777_215).contains(&n) => Ok(()),
+            _ => bad("vxlan vni (1..16777215)"),
+        },
+        Val::Ttl => match value.parse::<u32>() {
+            Ok(n) if (1..=255).contains(&n) => Ok(()),
+            _ => bad("ttl (1..255)"),
+        },
+        Val::VniList => {
+            if value == "all" {
+                Ok(())
+            } else {
+                validate_value(Val::Vni, value)
+            }
+        }
     }
 }
 
@@ -1082,6 +1218,7 @@ pub struct UnitInfo {
     pub addresses: Vec<String>,
     pub addresses6: Vec<String>,
     pub eth_switching: bool,
+    pub interface_mode: Option<String>,
     pub vlan_members: Vec<String>,
 }
 
@@ -1090,6 +1227,7 @@ pub struct IfaceInfo {
     pub name: String,
     pub disabled: bool,
     pub description: Option<String>,
+    pub mtu: Option<String>,
     pub units: Vec<UnitInfo>,
 }
 
@@ -1170,6 +1308,10 @@ pub fn interfaces(tree: &Node) -> Vec<IfaceInfo> {
                                 .find(&fam("ethernet-switching", &[]))
                                 .map(|n| !n.inactive)
                                 .unwrap_or(false),
+                            interface_mode: leaf_under(
+                                tree,
+                                &fam("ethernet-switching", &["interface-mode"]),
+                            ),
                             vlan_members: values_under(
                                 tree,
                                 &fam("ethernet-switching", &["vlan", "members"]),
@@ -1183,10 +1325,12 @@ pub fn interfaces(tree: &Node) -> Vec<IfaceInfo> {
                     .unwrap_or(0)
                     .cmp(&b.id.parse::<u32>().unwrap_or(0))
             });
+            let mtu = leaf_under(tree, &[base, vec!["mtu".into()]].concat());
             IfaceInfo {
                 name,
                 disabled,
                 description,
+                mtu,
                 units,
             }
         })
@@ -1299,7 +1443,12 @@ pub struct BgpGroupInfo {
     pub name: String,
     pub group_type: Option<String>,
     pub peer_as: Option<String>,
+    pub local_as: Option<String>,
     pub local_address: Option<String>,
+    pub multihop_ttl: Option<String>,
+    pub family_evpn: bool,
+    pub family_inet: bool,
+    pub export: Option<String>,
     pub neighbors: Vec<BgpNeighborInfo>,
 }
 
@@ -1342,9 +1491,147 @@ pub fn bgp_groups(tree: &Node) -> Vec<BgpGroupInfo> {
                 name: g.key.clone(),
                 group_type: leaf_under(tree, &[base.clone(), vec!["type".into()]].concat()),
                 peer_as: leaf_under(tree, &[base.clone(), vec!["peer-as".into()]].concat()),
-                local_address: leaf_under(tree, &[base, vec!["local-address".into()]].concat()),
+                local_as: leaf_under(tree, &[base.clone(), vec!["local-as".into()]].concat()),
+                local_address: leaf_under(
+                    tree,
+                    &[base.clone(), vec!["local-address".into()]].concat(),
+                ),
+                multihop_ttl: leaf_under(
+                    tree,
+                    &[base.clone(), vec!["multihop".into(), "ttl".into()]].concat(),
+                ),
+                family_evpn: flag_under(
+                    tree,
+                    &[
+                        base.clone(),
+                        vec!["family".into(), "evpn".into(), "signaling".into()],
+                    ]
+                    .concat(),
+                ),
+                family_inet: flag_under(
+                    tree,
+                    &[
+                        base.clone(),
+                        vec!["family".into(), "inet".into(), "unicast".into()],
+                    ]
+                    .concat(),
+                ),
+                export: leaf_under(tree, &[base, vec!["export".into()]].concat()),
                 neighbors,
             });
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+pub struct VlanInfo {
+    pub name: String,
+    pub vlan_id: Option<String>,
+    pub vni: Option<String>,
+}
+
+pub fn vlans_info(tree: &Node) -> Vec<VlanInfo> {
+    let mut out = Vec::new();
+    if let Some(vlans) = tree.child("vlans") {
+        if !vlans.inactive {
+            for v in &vlans.children {
+                if v.inactive {
+                    continue;
+                }
+                out.push(VlanInfo {
+                    name: v.key.clone(),
+                    vlan_id: leaf_under(tree, &["vlans".into(), v.key.clone(), "vlan-id".into()]),
+                    vni: leaf_under(
+                        tree,
+                        &["vlans".into(), v.key.clone(), "vxlan".into(), "vni".into()],
+                    ),
+                });
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SwitchOptions {
+    pub vtep_source_interface: Option<String>,
+    pub route_distinguisher: Option<String>,
+    pub vrf_target: Option<String>,
+}
+
+pub fn switch_options(tree: &Node) -> SwitchOptions {
+    SwitchOptions {
+        vtep_source_interface: tree.leaf_value(&["switch-options", "vtep-source-interface"]),
+        route_distinguisher: tree.leaf_value(&["switch-options", "route-distinguisher"]),
+        vrf_target: tree.leaf_value(&["switch-options", "vrf-target"]),
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EvpnConfig {
+    pub encapsulation_vxlan: bool,
+    pub extended_vni_list: Vec<String>,
+}
+
+pub fn evpn_config(tree: &Node) -> EvpnConfig {
+    EvpnConfig {
+        encapsulation_vxlan: flag_under(
+            tree,
+            &[
+                "protocols".into(),
+                "evpn".into(),
+                "encapsulation".into(),
+                "vxlan".into(),
+            ],
+        ),
+        extended_vni_list: values_under(
+            tree,
+            &[
+                "protocols".into(),
+                "evpn".into(),
+                "extended-vni-list".into(),
+            ],
+        ),
+    }
+}
+
+/// Prefixes a policy-statement exports: route-filters under terms
+/// that accept (direct protocol terms; minimal policy surface).
+pub fn policy_export_prefixes(tree: &Node, policy: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let base: Vec<String> = vec![
+        "policy-options".into(),
+        "policy-statement".into(),
+        policy.to_string(),
+        "term".into(),
+    ];
+    if let Some(terms) = tree.find(&base) {
+        if terms.inactive {
+            return out;
+        }
+        for term in &terms.children {
+            if term.inactive {
+                continue;
+            }
+            let tb = [base.clone(), vec![term.key.clone()]].concat();
+            let accepts = flag_under(
+                tree,
+                &[tb.clone(), vec!["then".into(), "accept".into()]].concat(),
+            );
+            if !accepts {
+                continue;
+            }
+            let rf = [tb, vec!["from".into(), "route-filter".into()]].concat();
+            if let Some(node) = tree.find(&rf) {
+                if !node.inactive {
+                    for c in &node.children {
+                        if !c.inactive {
+                            out.push(c.key.clone());
+                        }
+                    }
+                }
+            }
         }
     }
     out
@@ -1444,6 +1731,58 @@ pub fn validate_commit(tree: &Node) -> Vec<String> {
             }
         }
     }
+    // EVPN-VXLAN cross-checks (Junos requires VTEP identity when a
+    // VLAN carries a VXLAN VNI or EVPN encapsulation is configured).
+    let evpn = evpn_config(tree);
+    let so = switch_options(tree);
+    let vlan_list = vlans_info(tree);
+    let has_vni = vlan_list.iter().any(|v| v.vni.is_some());
+    if has_vni || evpn.encapsulation_vxlan {
+        if so.vtep_source_interface.is_none() {
+            errors.push(
+                "[edit switch-options]\n  'vtep-source-interface;'\n  missing mandatory statement: EVPN-VXLAN requires a VTEP source interface"
+                    .to_string(),
+            );
+        }
+        if so.route_distinguisher.is_none() {
+            errors.push(
+                "[edit switch-options]\n  'route-distinguisher;'\n  missing mandatory statement: EVPN-VXLAN requires a route-distinguisher"
+                    .to_string(),
+            );
+        }
+        if so.vrf_target.is_none() {
+            errors.push(
+                "[edit switch-options]\n  'vrf-target;'\n  missing mandatory statement: EVPN-VXLAN requires a vrf-target"
+                    .to_string(),
+            );
+        }
+        if !evpn.encapsulation_vxlan {
+            errors.push(
+                "[edit protocols evpn]\n  'encapsulation;'\n  missing mandatory statement: vxlan vni configured without 'protocols evpn encapsulation vxlan'"
+                    .to_string(),
+            );
+        }
+    }
+    for v in &vlan_list {
+        if v.vni.is_some() && v.vlan_id.is_none() {
+            errors.push(format!(
+                "[edit vlans {}]\n  'vxlan vni;'\n  missing mandatory statement: 'vlan-id'",
+                v.name
+            ));
+        }
+    }
+    for item in &evpn.extended_vni_list {
+        if item != "all"
+            && !vlan_list
+                .iter()
+                .any(|v| v.vni.as_deref() == Some(item.as_str()))
+        {
+            errors.push(format!(
+                "[edit protocols evpn]\n  'extended-vni-list {};'\n  VNI is not defined under any vlan",
+                item
+            ));
+        }
+    }
     errors
 }
 
@@ -1475,6 +1814,10 @@ pub struct JunState {
     pub pending_confirm: Option<PendingConfirm>,
     /// Usernames with a live SSH session (for `show system users`).
     pub sessions: Vec<String>,
+    /// Router-core engine (dataplane/BGP/EVPN), when running as a
+    /// lab node with ports. `None` in pure-CLI/test use: shows then
+    /// render config-derived state only, honestly labelled.
+    pub engine: Option<std::sync::Arc<crate::core::CoreEngine>>,
 }
 
 impl JunState {
@@ -1493,6 +1836,15 @@ impl JunState {
             }],
             pending_confirm: None,
             sessions: Vec::new(),
+            engine: None,
+        }
+    }
+
+    /// Push the ACTIVE tree into the core engine (commit / rollback
+    /// expiry). No-op without an engine.
+    pub fn apply_engine(&self) {
+        if let Some(engine) = &self.engine {
+            engine.apply(&self.active);
         }
     }
 
@@ -1535,6 +1887,7 @@ impl JunState {
             },
         );
         self.history.truncate(MAX_ROLLBACKS);
+        self.apply_engine();
         Some("commit confirmed timeout expired; configuration rolled back".to_string())
     }
 
@@ -1574,6 +1927,7 @@ impl JunState {
             },
         );
         self.history.truncate(MAX_ROLLBACKS);
+        self.apply_engine();
         match confirmed_minutes {
             Some(minutes) => {
                 self.pending_confirm = Some(PendingConfirm {
@@ -1643,6 +1997,7 @@ pub fn seeded_tree() -> Node {
          set interfaces ge-0/0/0\n\
          set interfaces ge-0/0/1\n\
          set interfaces ge-0/0/2\n\
+         set interfaces ge-0/0/3\n\
          set interfaces lo0 unit 0 family inet address 127.0.0.1/32\n",
         DEFAULT_HOSTNAME,
         DEFAULT_ADMIN,

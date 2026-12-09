@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 drones-core = { path = "../drones-core" }
+router-core = { path = "../../../router/crates/router-core" }
 russh = { workspace = true }
 tokio = { workspace = true }
 rand_core = { version = "0.6", features = ["getrandom", "std"] }
