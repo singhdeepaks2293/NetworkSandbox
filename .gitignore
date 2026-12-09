@@ -4,3 +4,7 @@
 clab-*
 IEEE/
 target/
+
+# containerlab runtime state + backups
+lab-state/
+*.clab.yml.bak
