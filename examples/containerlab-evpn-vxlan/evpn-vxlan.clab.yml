@@ -54,6 +54,17 @@ name: evpn-vxlan
 # Hosts get NET_ADMIN for their address setup. ip_forward stays 0 in
 # the router netns: the router daemon forwards, the kernel must not.
 
+# Management network on a non-default subnet: containerlab's default
+# 172.20.20.0/24 overlaps the NetBox (sourceoftruth) Docker network
+# 172.20.0.0/16 on the lab host -- deploy failed on pool overlap
+# 2026-12-09. 172.24.20.0/24 was free there (172.19/.20/.21/.22/.23
+# and 172.31.31.0/24 in use). Distinct network name so this lab and
+# others can coexist.
+mgmt:
+  network: clab-evpn-vxlan
+  ipv4-subnet: 172.24.20.0/24
+  ipv6-subnet: 2001:172:24:20::/64
+
 topology:
   nodes:
     switch1:

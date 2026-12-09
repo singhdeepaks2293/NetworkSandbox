@@ -41,6 +41,15 @@ name: drones-lab
 # Ports mirror the live daemons and docker-compose.yml: EOS SSH 2222,
 # IOS-XE SSH 2223, FGT SSH 2225 / GUI 8081, PAN SSH 2226 / GUI 8082.
 
+# Management network on a non-default subnet: containerlab's default
+# 172.20.20.0/24 overlaps the NetBox (sourceoftruth) Docker network
+# 172.20.0.0/16 on the lab host. 172.24.21.0/24 sits beside the
+# EVPN-VXLAN lab's 172.24.20.0/24 so both labs can run together.
+mgmt:
+  network: clab-drones-lab
+  ipv4-subnet: 172.24.21.0/24
+  ipv6-subnet: 2001:172:24:21::/64
+
 topology:
   nodes:
     fgt:
