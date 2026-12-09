@@ -302,9 +302,9 @@ wait_bgp() { # port neighbour flavour(eos|iosxe) label
     return 1
 }
 
-assert_route() { # port prefix label
+assert_route() { # port prefix label (poll 90s: eBGP MRAI is 30s)
     local port=$1 prefix=$2 label=$3 i out
-    for i in $(seq 1 15); do
+    for i in $(seq 1 45); do
         out=$(console "$port" show "show ip route" 2>/dev/null)
         echo "$out" | grep -F "$prefix" >/dev/null && { pass "$label"; return 0; }
         sleep 2
