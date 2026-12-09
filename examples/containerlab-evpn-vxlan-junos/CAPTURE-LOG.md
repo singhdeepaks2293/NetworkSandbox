@@ -83,6 +83,9 @@ listeners close first); core close_session retry capped
 15 s; OpenSent wait capped 30 s. Regression test
 two_vnis_get_distinct_rds_and_imet_routes.
 
-Verification: pending parent live re-run (capture per
-stage; expect flood-list populated both VNIs, sessions
-re-Established in seconds after each commit).
+Verification: 9672741 live re-run 2026-12-09 16:50-17:02
+IST ALL CHECKS PASSED (45 PASS, 0 FAIL); capture
+lab-state/capture-junos-switch1-eth1-verify.pcap 55 VXLAN
+packets, no loopback ARP; both VNIs flood [10.0.0.3]
+encap/decap 4; sessions re-Established fast after commits.
+Entry 1 closed.

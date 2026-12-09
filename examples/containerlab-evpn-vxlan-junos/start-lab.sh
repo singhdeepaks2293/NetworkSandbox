@@ -60,7 +60,10 @@ docker pull "$ALPINE_IMAGE"
 # same underlay-only state. Checked-in boot configs bind read-only.
 echo "== Clearing lab-state/ (fresh boot state) =="
 for sw in switch1 switch2 switch3; do
-    rm -rf "$SCRIPT_DIR/lab-state/$sw"
+    # Containers run as root, so rollback files are root-owned;
+    # clear via a throwaway container when plain rm fails.
+    rm -rf "$SCRIPT_DIR/lab-state/$sw" 2>/dev/null || \
+        docker run --rm -v "$SCRIPT_DIR/lab-state:/ls" alpine rm -rf "/ls/$sw"
     mkdir -p "$SCRIPT_DIR/lab-state/$sw"
 done
 
