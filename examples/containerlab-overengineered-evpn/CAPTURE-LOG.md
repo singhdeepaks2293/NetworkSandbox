@@ -24,5 +24,21 @@ hellos, BFD UDP/3784, HSRP UDP/1985, VRRP proto 112, LLDP ethertype
 0x88cc, VXLAN UDP/4789 carrying host ICMP. Save pcap into lab-state/
 and record per-stage results here, pass or fail.
 
-## Entry 1 — first live run
-Pending.
+## Entry 1 — first live run (2026-12-10 01:38-02:01 IST, server 192.168.1.18)
+- Symptom: staged checks 39 PASS / 2 FAIL. Data plane green:
+  host1<->host2 ping both ways (0.576-0.749 ms), anycast GW
+  10.10.1.1 ping from both hosts, OSPF FULL, BFD present, iBGP
+  EVPN Established, Type-2/3 present, dummy tenant unreachable.
+  FAILs: VRRP/HSRP assert, ACL assert.
+- Capture evidence: switch1 eth1, 300 s, lab-state/
+  capture-switch1-eth1.pcap 95,596 bytes; 65 VXLAN (UDP/4789)
+  packets, 60 OSPF packets (hellos 172.16.1.0<->.1 to 224.0.0.5).
+- Root cause found from console, not wire: features ARE active.
+  show vrrp: group 10 Backup, hellos received 569. show standby:
+  HSRP group 20 Standby, hellos sent 190/received 189.
+  show access-lists: UNDERLAY-IN permit ip any any, applied
+  inbound. Asserts expected Master/Active election on switch1
+  and an ACL match counter the CLI does not render.
+- Fix: asserts now check VRRP/HSRP active state + hellos received,
+  and ACL presence (applied inbound; no counter rendered).
+- Verification capture/rerun: pending rerun after this fix.
