@@ -10,14 +10,20 @@
 #                               telnet 127.0.0.1 2231/2232/2233)
 #   ./start-lab.sh --destroy    tear the lab down (destroy --cleanup)
 #
-# Requires Docker, containerlab and python3 on the host. This script
-# has NOT been run in the sandbox (no Docker / containerlab there, raw
-# sockets denied) -- run it on the Fedora host.
+# Requires Docker, containerlab and python3 on the host. containerlab
+# needs root (netns/veth setup), so deploy/destroy run via sudo unless
+# already root -- a NOPASSWD sudoers entry for containerlab makes this
+# prompt-free. First host run 2026-12-09: images built fine, deploy
+# failed without sudo, hence the CLAB wrapper below.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
 LAB_FILE="$SCRIPT_DIR/evpn-vxlan.clab.yml"
+
+# containerlab requires root; wrap with sudo unless already root.
+CLAB="containerlab"
+[ "$(id -u)" -ne 0 ] && CLAB="sudo containerlab"
 
 # Image tags -- must match evpn-vxlan.clab.yml.
 EOS_IMAGE=networksandbox-router-eos:latest
@@ -26,7 +32,7 @@ ALPINE_IMAGE=alpine:3.19
 
 case "${1:-}" in
     --destroy)
-        containerlab destroy -t "$LAB_FILE" --cleanup
+        $CLAB destroy -t "$LAB_FILE" --cleanup
         exit 0
         ;;
     --help|-h)
@@ -63,7 +69,7 @@ done
 # --reconfigure makes re-runs idempotent: an already-deployed lab of
 # the same name is destroyed and redeployed instead of erroring.
 echo "== Deploying lab =="
-containerlab deploy -t "$LAB_FILE" --reconfigure
+$CLAB deploy -t "$LAB_FILE" --reconfigure
 
 if [ "${1:-}" = "--skip-test" ]; then
     echo

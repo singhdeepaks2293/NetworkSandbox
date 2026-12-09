@@ -7,17 +7,22 @@
 #   ./start-lab.sh            build images, deploy, run ./test-drones-lab.sh
 #   ./start-lab.sh --destroy  tear the lab down (containerlab destroy --cleanup)
 #
-# Requires Docker and containerlab on the host. This script has NOT been
-# run in the sandbox (no Docker / containerlab there, raw sockets denied)
-# — run it on the Fedora host.
+# Requires Docker and containerlab on the host. containerlab needs
+# root (netns/veth setup), so deploy/destroy run via sudo unless
+# already root -- a NOPASSWD sudoers entry for containerlab makes
+# this prompt-free.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
 LAB_FILE="$SCRIPT_DIR/drones-lab.clab.yml"
 
+# containerlab requires root; wrap with sudo unless already root.
+CLAB="containerlab"
+[ "$(id -u)" -ne 0 ] && CLAB="sudo containerlab"
+
 if [ "${1:-}" = "--destroy" ]; then
-    containerlab destroy -t "$LAB_FILE" --cleanup
+    $CLAB destroy -t "$LAB_FILE" --cleanup
     exit 0
 fi
 if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
@@ -36,7 +41,7 @@ docker build -f Dockerfile.paloalto -t dronefirewall-pan:latest "$REPO_ROOT/dron
 docker pull alpine:3.19
 
 echo "== Deploying lab =="
-containerlab deploy -t "$LAB_FILE"
+$CLAB deploy -t "$LAB_FILE"
 
 echo "== Running checks =="
 "$SCRIPT_DIR/test-drones-lab.sh"
