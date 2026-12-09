@@ -716,7 +716,7 @@ impl VxlanState {
         for vni in vnis {
             let flood: Vec<String> = self.flood_list(vni.id).iter().map(|ip| crate::format_ip(*ip)).collect();
             lines.push(format!(
-                " VNI {} vlan {} vrf {} flood {} [{}] encap {} decap {} bum {} mtu-drops {}",
+                " VNI {} vlan {} vrf {} flood {} [{}] encap {} decap {} bum {} mtu-drops {} no-route-drops {} no-arp-drops {} decap-drops {}",
                 vni.id,
                 vni.vlan.map(|v| v.to_string()).unwrap_or_else(|| "-".to_string()),
                 vni.vrf,
@@ -726,6 +726,9 @@ impl VxlanState {
                 vni.counters.decap_packets,
                 vni.counters.bum_replicated,
                 vni.counters.mtu_drops,
+                vni.counters.no_route_drops,
+                vni.counters.no_arp_drops,
+                vni.counters.decap_drops,
             ));
         }
         lines

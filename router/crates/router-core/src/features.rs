@@ -49,8 +49,8 @@ pub const EOS_ONLY: &[Flavour] = &[Flavour::Eos];
 /// The full feature catalogue (DESIGN.md §3, Phase 1 ids).
 pub static FEATURES: &[FeatureDef] = &[
     FeatureDef { id: "ip-routing", aliases: &["ip_routing"], category: "L3", description: "IPv4/IPv6 routing between interfaces", deps: &[], status: "implemented", flavours: BOTH },
-    FeatureDef { id: "ipv4-routing", aliases: &["ipv4_routing"], category: "L3", description: "IPv4 unicast routing", deps: &["ip-routing"], status: "implemented", flavours: BOTH },
-    FeatureDef { id: "ipv6-routing", aliases: &["ipv6_routing"], category: "L3", description: "IPv6 unicast routing", deps: &["ip-routing"], status: "implemented", flavours: BOTH },
+    FeatureDef { id: "ipv4-routing", aliases: &["ipv4_routing"], category: "L3", description: "IPv4 unicast routing", deps: &["ip-routing", "arp"], status: "implemented", flavours: BOTH },
+    FeatureDef { id: "ipv6-routing", aliases: &["ipv6_routing"], category: "L3", description: "IPv6 unicast routing", deps: &["ip-routing", "nd"], status: "implemented", flavours: BOTH },
     FeatureDef { id: "static-routing", aliases: &["static_routing"], category: "L3", description: "Static IPv4/IPv6 routes", deps: &["ip-routing"], status: "implemented", flavours: BOTH },
     FeatureDef { id: "arp", aliases: &[], category: "L3", description: "Address Resolution Protocol (RFC 826)", deps: &[], status: "implemented", flavours: BOTH },
     FeatureDef { id: "nd", aliases: &[], category: "L3", description: "IPv6 Neighbor Discovery (RFC 4861)", deps: &[], status: "implemented", flavours: BOTH },
@@ -130,7 +130,7 @@ pub static FEATURES: &[FeatureDef] = &[
     FeatureDef { id: "sr-mpls", aliases: &[], category: "MPLS", description: "Segment Routing MPLS (RFC 8660)", deps: &["mpls"], status: "implemented", flavours: BOTH },
     FeatureDef { id: "srv6", aliases: &[], category: "MPLS", description: "Segment Routing over IPv6 (RFC 8754/8986)", deps: &["ipv6-routing"], status: "implemented", flavours: BOTH },
     FeatureDef { id: "l2-bridging", aliases: &[], category: "L2", description: "Access-port VLAN bridging + MAC learning/ageing (IEEE 802.1Q)", deps: &[], status: "implemented", flavours: BOTH },
-    FeatureDef { id: "vxlan", aliases: &[], category: "MPLS", description: "VXLAN L2 overlay encap/decap + ingress replication, UDP 4789 (RFC 7348)", deps: &["ip-routing", "l2-bridging"], status: "implemented", flavours: BOTH },
+    FeatureDef { id: "vxlan", aliases: &[], category: "MPLS", description: "VXLAN L2 overlay encap/decap + ingress replication, UDP 4789 (RFC 7348)", deps: &["ip-routing", "l2-bridging", "arp"], status: "implemented", flavours: BOTH },
     FeatureDef { id: "evpn", aliases: &[], category: "MPLS", description: "EVPN Type 2/3/5 via MP-BGP AFI 25/SAFI 70 (RFC 7432/8365)", deps: &["mp-bgp", "vxlan"], status: "implemented", flavours: BOTH },
     FeatureDef { id: "mpls-ldp", aliases: &[], category: "MPLS", description: "MPLS LDP neighbour/label distribution (RFC 5036)", deps: &["mpls"], status: "implemented", flavours: BOTH },
     FeatureDef { id: "mpls-l3vpn", aliases: &[], category: "MPLS", description: "MPLS L3VPN (vpnv4 + VRF, RFC 4364)", deps: &["mpls", "mp-bgp", "vrf"], status: "implemented", flavours: BOTH },
@@ -493,6 +493,25 @@ mod tests {
         let pos = |id: &str| newly.iter().position(|x| x == id).unwrap();
         assert!(pos("ip-routing") < pos("ipv4-routing"));
         assert!(pos("ipv4-routing") < pos("ospf"));
+    }
+
+    #[test]
+    fn arp_and_nd_come_with_routing() {
+        // Regression (EVPN lab Entry 2): arp/nd were orphans — no
+        // feature depended on them and nothing auto-enabled them,
+        // so daemon ARP never learned and VXLAN encap dropped
+        // no-ARP forever. Routing/overlay features must pull them.
+        let mut f = Features::new();
+        f.enable_with_deps("ipv4-routing").unwrap();
+        assert!(f.is_enabled("arp"), "ipv4-routing must enable arp");
+
+        let mut f = Features::new();
+        f.enable_with_deps("vxlan").unwrap();
+        assert!(f.is_enabled("arp"), "vxlan must enable arp");
+
+        let mut f = Features::new();
+        f.enable_with_deps("ipv6-routing").unwrap();
+        assert!(f.is_enabled("nd"), "ipv6-routing must enable nd");
     }
 
     #[test]

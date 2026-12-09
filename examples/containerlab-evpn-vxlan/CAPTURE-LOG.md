@@ -166,5 +166,168 @@ time).
 
 ### Verification capture
 
-Pending — after the fix, re-capture the same link and record the
-BGP OPEN/KEEPALIVE exchange and Established state.
+Done 2026-12-09 ~13:42-14:08 IST, fix at 56cca84, capture started
+inside switch1 before mirroring so it spans convergence
+(lab-state/capture-switch1-eth1-verify.pcap, 2,708 bytes):
+
+- ARP who-has/is-at, then one RST to switch2's SYN an instant
+  before switch1's listener bound; 7 ms later switch1's SYN ->
+  SYN-ACK -> ACK, then BGP payloads both ways (50-byte OPENs,
+  19-byte KEEPALIVEs, UPDATEs), periodic KEEPALIVEs after.
+- `ss`: LISTEN 10.0.0.2:179 and 172.16.1.0:179; ESTAB
+  172.16.1.0:53087 -> 172.16.1.1:179.
+- `show logging`: cannot-listen (will retry) x2, connect error 99,
+  connect refused x1, then "listening on 172.16.1.0:179",
+  "listening on 10.0.0.2:179", "TCP connected", "OPEN accepted",
+  "session Established".
+- Full staged checks: underlay stage ALL PASS (both eBGP
+  sessions Established, all loopbacks in all RIBs, local VLAN-10
+  ping). Entry 1 closed. Downstream failures are Entries 2-3.
+
+---
+
+## Entry 2 — 2026-12-09 — VXLAN encap 0: host traffic never encapsulated
+
+### Symptom
+
+Same run, stage 1 static VXLAN: config applied clean, VTEP peer
+10.0.0.3 static [10010] listed, local bridging works, underlay
+Established — but host1->host2 over VXLAN fails both ways, no
+remote MAC learned, VNI counters encap 0 decap 0 bum 0
+mtu-drops 0. Stage 2 dual-tenant and MTU stages fail the same
+way (isolation expectations pass).
+
+### Capture evidence
+
+Confirmed 2026-12-09 14:09-14:24 IST, fresh stage-1
+reproduction (underlay Established first). Captures on switch1
+eth2 (host port) and eth1 (underlay) during host1 pings,
+pcaps lab-state/capture-switch1-eth{1,2}-stage1.pcap:
+
+- eth2: host1 ARP who-has 10.10.1.12 repeated 5x, never
+  answered; host1->host3 local ARP+ICMP works (control).
+- eth1: ONLY daemon ARP pairs, once per ping second —
+  who-has 172.16.1.1 tell 172.16.1.0, kernel reply is-at —
+  20 ARP lines, ZERO UDP/4789 frames either direction.
+  Request/reply looping with no encap is the predicted
+  signature: daemon asks, kernel answers, daemon drops the
+  reply (arp feature off), table stays empty, next frame asks
+  again.
+- Post-ping: encap still 0, no error logged, kernel neigh
+  172.16.1.1 REACHABLE, UDP 4789 sink bound.
+
+### How the root cause was found
+
+Code audit of the flood/encap path (capture confirmation
+pending): feature enablement, flood list, source_ip, RIB and MTU
+all check out — `interface Vxlan1` auto-enables vxlan +
+l2-bridging, flood_list(10010) = [10.0.0.3]. The drop is the ARP
+gate in send_vxlan (bridge.rs): daemon ARP lookup for next-hop
+172.16.1.1 misses, no_arp_drops increments (a counter `show
+vxlan vni` never displayed), encap counter never reached.
+Daemon ARP can never learn because the `arp` feature is an
+orphan: all features default off, no feature depended on `arp`,
+nothing auto-enabled it, no lab config enables it — and the
+dataplane drops ARP frames when the feature is off, including
+the replies to the daemon's own requests. Kernel neighbour
+tables are fine (kernel TCP/ping work); the daemon table is a
+separate store fed only by AF_PACKET ARP frames. Transit
+switch2 forwarding hits the same empty-table gate, and kernel
+ip_forward=0 removes any fallback.
+
+### Root cause
+
+`arp` feature orphaned: never enabled, so daemon ARP never
+learns, so every VXLAN encap (and any daemon forwarding) drops
+no-ARP. Same latent bug for `nd` under IPv6.
+
+### How it was solved
+
+Implemented locally, capture confirmation + lab re-run pending:
+`arp` is now a dependency of `ipv4-routing` and `vxlan`; `nd`
+of `ipv6-routing`. `show vxlan vni` (both renderers) now shows
+no-route-drops/no-arp-drops/decap-drops so this class of drop is
+visible. Regression tests: arp_and_nd_come_with_routing.
+
+### Verification capture
+
+Pending lab re-run: expect daemon ARP who-has/is-at on eth1,
+then UDP/4789 VXLAN frames, encap counter incrementing,
+host1<->host2 ping success.
+
+---
+
+## Entry 3 — 2026-12-09 — EVPN stage: sessions drop to Idle, never re-establish
+
+### Symptom
+
+Stage 3 config applied clean (static flood removed, flood evpn,
+neighbour 10.0.0.3 update-source Loopback0 ebgp-multihop 2,
+vlan 10/20 rd/rt auto, l2vpn evpn activate). EVPN RIB and type-3
+IMET routes present, but EVPN session never Established and the
+previously-Established underlay neighbour was Idle afterwards
+(MsgRcvd 11 MsgSent 14, Pfx 0). Host pings and EVPN MAC learning
+fail (encap/decap still 0, see Entry 2).
+
+### Capture evidence
+
+Stage-3 state console evidence collected 2026-12-09 (before
+redeploy): switch1/switch3 show logging both show session
+Established, then a connection-collision resolution closing
+the session, then repeated `bgp: connect to 10.0.0.3/10.0.0.2
+failed: Connection timed out (os error 110)` — silent-drop
+timeout, not refused, matching transit swallow at switch2.
+Underlay neighbours Idle MsgRcvd 11 MsgSent 14.
+
+Collision mechanism (code): convergent wake makes both sides
+connect simultaneously; the loser's OPEN can arrive after the
+session reached OpenConfirm/Established, where process_open
+treated any OPEN as FSM error and closed the whole session
+into Idle + 120 s retry. Fixed: late OPEN on a second
+connection whose OPEN was never processed closes only that
+connection, session kept. Regression test
+collision_loser_open_does_not_kill_established_session.
+
+### How the root cause was found
+
+Code audit (capture/console confirmation pending): config-path
+resets and activation semantics ruled out — re-entering
+`router bgp`, vlan and address-family submodes reset nothing;
+EOS neighbour activation state does not gate connecting. The
+EVPN session is loopback-to-loopback across transit switch2:
+SYN leaves switch1 kernel correctly (source-bind loopback,
+TTL 2, kernel route via switch2), switch2 kernel drops it
+(ip_forward=0 by design), and switch2's daemon copy hits an
+early return for ANY TCP packet with dst port 179 — no check
+that the destination is one of ours. Transit BGP was swallowed,
+never forwarded. Even forwarded, daemon forwarding would hit
+Entry 2's empty-ARP gate. Silent drop fits the failure mode
+(no RST, connect timeout, Active, 120 s retry).
+Underlay neighbour Idle afterwards: no stage-3 config path
+resets it; Idle means a close within the prior 120 s
+(hold-timer/NOTIFICATION/FSM/dead-connection). `show logging`
+on both ends settles which — evidence being collected.
+Type-3 IMET in show output is locally originated desired state,
+not received routes; expected without a session.
+
+### Root cause
+
+Transit TCP/179 swallowed at the transit router (missing
+is-ours check), plus Entry 2's ARP gate behind it. Underlay
+Idle trigger still to confirm from logs.
+
+### How it was solved
+
+Implemented locally, capture confirmation + lab re-run pending:
+dst-port-179 early return now only for packets addressed to
+one of our IPv4 addresses; transit BGP falls through to
+forwarding. Also fixed latent tick gating: no connect attempts
+while BGP process disabled or neighbour shut down. Regression
+tests: transit_tcp_179_is_forwarded_not_swallowed,
+tick_makes_no_connect_attempts_when_disabled_or_shutdown.
+
+### Verification capture
+
+Pending lab re-run: expect SYN 10.0.0.2->10.0.0.3:179 forwarded
+through switch2 (in eth1, out eth2), EVPN session Established,
+type-2/3 exchange, host pings across EVPN/VXLAN.

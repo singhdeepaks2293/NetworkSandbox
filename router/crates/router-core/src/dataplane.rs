@@ -1035,11 +1035,15 @@ fn handle_ipv4_with_bypass(
     if crate::phase2_wire::ipv4_hook(rt, io, port, &ip) {
         return;
     }
-    // TCP dst port 179: the kernel TCP stack delivers to the BGP
-    // listener; do not count, just return.
+    // TCP dst port 179 addressed to us: the kernel TCP stack
+    // delivers to the BGP listener; do not count, just return.
+    // Transit BGP (loopback-to-loopback eBGP across this router,
+    // e.g. EVPN VTEP sessions) must fall through to forwarding —
+    // swallowing it made such sessions impossible (lab
+    // CAPTURE-LOG Entry 3).
     if ip.proto == PROTO_TCP && ip.payload.len() >= 4 {
         let dport = u16::from_be_bytes([ip.payload[2], ip.payload[3]]);
-        if dport == crate::bgp::BGP_PORT {
+        if dport == crate::bgp::BGP_PORT && rt.is_our_ipv4(ip.dst).is_some() {
             return;
         }
     }
@@ -1560,6 +1564,36 @@ mod tests {
         handle_frame(&mut rt, &io, 1, &frame);
         assert!(io.take_captured().is_empty());
         assert_eq!(rt.counters.dropped, before);
+    }
+
+    #[test]
+    fn transit_tcp_179_is_forwarded_not_swallowed() {
+        // Regression (EVPN lab Entry 3): loopback-to-loopback eBGP
+        // across a transit router was swallowed by the dst-port-179
+        // early return, which did not check whether the packet was
+        // addressed to us. Transit BGP must be forwarded.
+        let io = Io::capture();
+        let mut rt = test_router();
+        let host_mac: [u8; 6] = [0x02, 0, 0, 0, 0, 0x0a];
+        let nh_mac: [u8; 6] = [0x02, 0, 0, 0, 0, 0x02];
+        rt.arp.learn(ip("10.0.1.2"), nh_mac, 2, Instant::now());
+        let mut tcp = vec![0u8; 20];
+        tcp[0..2].copy_from_slice(&49152u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&179u16.to_be_bytes());
+        tcp[13] = 0x02; // SYN
+        // 10.0.0.2 -> 10.0.1.2:179, transit via port 2's subnet.
+        let pkt = build_ipv4(ip("10.0.0.2"), ip("10.0.1.2"), PROTO_TCP, 64, &tcp, 1);
+        let frame = build_eth(rt.interfaces[0].mac, host_mac, ETHERTYPE_IPV4, &pkt);
+        handle_frame(&mut rt, &io, 1, &frame);
+        let cap = io.take_captured();
+        assert_eq!(cap.len(), 1, "transit SYN must be forwarded");
+        assert_eq!(cap[0].0, 2);
+        let f = parse_eth(&cap[0].1).unwrap();
+        assert_eq!(f.dst, nh_mac);
+        let out = parse_ipv4(f.payload).unwrap();
+        assert_eq!(out.src, ip("10.0.0.2"));
+        assert_eq!(out.dst, ip("10.0.1.2"));
+        assert_eq!(out.ttl, 63);
     }
 
     #[test]

@@ -1324,9 +1324,13 @@ fn bind_missing_listeners(rt: &mut Router, now: Instant) {
                 // interface configured): the underlay may only now
                 // be reachable, so do not leave neighbours sleeping
                 // out a 120 s connect-retry — retry on the next tick.
-                for nb in rt.bgp.neighbours.values_mut() {
-                    if matches!(nb.state, BgpState_::Idle | BgpState_::Active) {
-                        nb.connect_retry_at = Some(now);
+                if rt.bgp.enabled {
+                    for nb in rt.bgp.neighbours.values_mut() {
+                        if !nb.shutdown
+                            && matches!(nb.state, BgpState_::Idle | BgpState_::Active)
+                        {
+                            nb.connect_retry_at = Some(now);
+                        }
                     }
                 }
             }
@@ -1817,10 +1821,14 @@ pub fn tick(rt: &mut Router, io: &Io, now: Instant) {
         };
         match nb.state {
             BgpState_::Idle | BgpState_::Active => {
-                let due = nb
-                    .connect_retry_at
-                    .map(|t| now >= t)
-                    .unwrap_or(true);
+                // No connect attempts while the process is disabled
+                // or the neighbour is administratively shut down.
+                let due = rt.bgp.enabled
+                    && !nb.shutdown
+                    && nb
+                        .connect_retry_at
+                        .map(|t| now >= t)
+                        .unwrap_or(true);
                 if due {
                     try_connect(rt, &mut conns, peer_ip, now);
                 }
@@ -2153,8 +2161,38 @@ fn process_open(
         return true;
     }
 
-    // OPEN in OpenConfirm or Established is a FSM error (RFC 4271 §8.2.2).
+    // OPEN in OpenConfirm or Established is a FSM error (RFC 4271
+    // §8.2.2) — unless it arrived on a second connection whose OPEN
+    // was never processed: that is the collision loser's OPEN
+    // landing late (simultaneous connect, RFC 4271 §6.8). Close
+    // only that connection; the live session must survive. (Lab
+    // Entry 3: convergent wake made both sides connect at once,
+    // the loser's OPEN killed the Established session, neighbour
+    // sat Idle for the 120 s retry.)
     if state == BgpState_::OpenConfirm || state == BgpState_::Established {
+        let collision_loser_open = conns
+            .get(&peer_ip)
+            .map(|list| {
+                list.len() >= 2
+                    && list
+                        .get(conn_idx)
+                        .map(|c| !c.open_received)
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if collision_loser_open {
+            if let Some(list) = conns.get_mut(&peer_ip) {
+                if conn_idx < list.len() {
+                    let conn = list.remove(conn_idx);
+                    let _ = conn.stream.shutdown(std::net::Shutdown::Both);
+                }
+            }
+            rt.log_line(format!(
+                "bgp: collision with {} resolved (closed late-OPEN connection, session kept)",
+                format_ip(peer_ip)
+            ));
+            return true;
+        }
         send_notification(rt, conns, peer_ip, BGP_ERR_FSM, 0, &[], now);
         close_session(rt, conns, peer_ip, now, true);
         return true;
@@ -3999,6 +4037,102 @@ mod tests {
         assert!(
             a.bgp.listeners.is_empty(),
             "disabled BGP must stay unbound across ticks"
+        );
+    }
+
+    #[test]
+    fn tick_makes_no_connect_attempts_when_disabled_or_shutdown() {
+        // tick used to ignore enabled/shutdown: a disabled process
+        // or shut-down neighbour still attempted TCP connects.
+        let mut a = Router::with_test_ports(Flavour::Iosxe, 1).test_with_bgp_port(17932);
+        a.interfaces[0].admin_up = true;
+        a.interfaces[0].link_up = true;
+        a.interfaces[0].ipv4 = Some((ip("127.0.0.1"), 8));
+        a.rebuild_connected();
+        a.bgp.local_as = 65011;
+        add_neighbour(&mut a, ip("127.0.0.2"), 65001);
+        let io = Io::capture();
+
+        // Process disabled: no attempt (state/retry untouched).
+        a.bgp.enabled = false;
+        tick(&mut a, &io, Instant::now());
+        let nb = &a.bgp.neighbours[&ip("127.0.0.2")];
+        assert_eq!(nb.state, BgpState_::Idle);
+        assert!(nb.connect_retry_at.is_none());
+
+        // Enabled but neighbour shut down: still no attempt.
+        a.bgp.enabled = true;
+        a.bgp.neighbours.get_mut(&ip("127.0.0.2")).unwrap().shutdown = true;
+        tick(&mut a, &io, Instant::now());
+        let nb = &a.bgp.neighbours[&ip("127.0.0.2")];
+        assert_eq!(nb.state, BgpState_::Idle);
+        assert!(nb.connect_retry_at.is_none());
+    }
+
+    #[test]
+    fn collision_loser_open_does_not_kill_established_session() {
+        // Regression (EVPN lab Entry 3): simultaneous connect, the
+        // loser's OPEN arrives after the session reached
+        // Established. It must close only the loser connection,
+        // not FSM-error the whole session into Idle.
+        let mut a = Router::with_test_ports(Flavour::Iosxe, 1).test_with_bgp_port(17933);
+        a.interfaces[0].admin_up = true;
+        a.interfaces[0].link_up = true;
+        a.interfaces[0].ipv4 = Some((ip("127.0.0.1"), 8));
+        a.rebuild_connected();
+        a.bgp.local_as = 65011;
+        a.bgp.enabled = true;
+        add_neighbour(&mut a, ip("127.0.0.2"), 65001);
+        {
+            let nb = a.bgp.neighbours.get_mut(&ip("127.0.0.2")).unwrap();
+            nb.state = BgpState_::Established;
+            nb.peer_router_id = Some(ip("10.0.0.1"));
+            nb.open_received = true;
+            nb.open_sent = true;
+        }
+        // Two live connections: session conn (OPEN processed) and
+        // collision loser (OPEN not yet processed).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mk_conn = |outgoing: bool, open_received: bool| {
+            let client = TcpStream::connect(addr).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            drop(client);
+            BgpConn {
+                stream: server,
+                outgoing,
+                rx_buf: Vec::new(),
+                tx_buf: Vec::new(),
+                open_received,
+            }
+        };
+        let mut conns: HashMap<u32, Vec<BgpConn>> = HashMap::new();
+        conns.insert(
+            ip("127.0.0.2"),
+            vec![mk_conn(true, true), mk_conn(false, false)],
+        );
+        let closed = process_open(
+            &mut a,
+            &mut conns,
+            ip("127.0.0.2"),
+            1, // loser's OPEN
+            4,
+            65001,
+            180,
+            ip("10.0.0.1"),
+            Vec::new(),
+            Instant::now(),
+        );
+        assert!(closed, "loser connection pumping stops");
+        assert_eq!(
+            a.bgp.neighbours[&ip("127.0.0.2")].state,
+            BgpState_::Established,
+            "session must survive collision-loser OPEN"
+        );
+        assert_eq!(
+            conns.get(&ip("127.0.0.2")).map(|v| v.len()),
+            Some(1),
+            "only the loser connection is closed"
         );
     }
 

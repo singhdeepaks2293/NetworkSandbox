@@ -3887,7 +3887,7 @@ fn show_vxlan(rt: &Router, args: &[&str]) -> Vec<String> {
             for vni in vnis {
                 let flood: Vec<String> = rt.vxlan.flood_list(vni.id).iter().map(|ip| crate::format_ip(*ip)).collect();
                 out.push(format!(
-                    " vni {} vlan {} vrf {} flood {} [{}] encap {} decap {} bum {} mtu-drops {}",
+                    " vni {} vlan {} vrf {} flood {} [{}] encap {} decap {} bum {} mtu-drops {} no-route-drops {} no-arp-drops {} decap-drops {}",
                     vni.id,
                     vni.vlan.map(|v| v.to_string()).unwrap_or_else(|| "-".to_string()),
                     vni.vrf,
@@ -3897,6 +3897,9 @@ fn show_vxlan(rt: &Router, args: &[&str]) -> Vec<String> {
                     vni.counters.decap_packets,
                     vni.counters.bum_replicated,
                     vni.counters.mtu_drops,
+                    vni.counters.no_route_drops,
+                    vni.counters.no_arp_drops,
+                    vni.counters.decap_drops,
                 ));
             }
             out
