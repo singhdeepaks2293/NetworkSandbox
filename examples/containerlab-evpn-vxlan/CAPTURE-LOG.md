@@ -472,4 +472,7 @@ including EVPN host pings both tenants/directions; sessions
 stable, no flap; flood lists populated; no-route/no-arp
 drops 0. Single FAIL was flood-list assert timing (empty at
 check, populated post-run) — script now polls that assert.
-Entry 5 closed pending one clean ALL CHECKS PASSED run.
+Entry 5 closed: final run efacfc1 2026-12-09 16:09-16:15 IST
+ALL CHECKS PASSED (61 PASS, 0 FAIL), capture
+capture-switch1-eth1-final2.pcap 79 VXLAN packets, no
+loopback ARP. Lab left running stage-3.
