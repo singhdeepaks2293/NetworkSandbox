@@ -382,7 +382,15 @@ class Term {
       ev.preventDefault();
       if (k === "Enter") this.write("\r\n");
       else if (k === "Backspace") this.write("\b \b");
-      else if (k.length === 1 && !ev.ctrlKey) this.write(k);
+      else if (k.length === 1 && !ev.ctrlKey) {
+        // Device sends prompt + newline; echo on the prompt line.
+        const last = this.lines[this.lines.length - 1];
+        const prev = this.lines[this.lines.length - 2] || "";
+        if (last === "" && /[>#]\s*$/.test(prev)) {
+          this.lines.pop(); this.col = prev.length;
+        }
+        this.write(k);
+      }
       this.send(out);
     }
   }
@@ -398,7 +406,7 @@ class Term {
         break;
       }
     }
-    text = text.split(MARKER).join("");
+    text = text.split(MARKER + " ").join("").split(MARKER).join("");
     for (let i = 0; i < text.length; i++) {
       const c = text[i];
       if (c === "\x1b") { // skip CSI / OSC / single-char escapes
