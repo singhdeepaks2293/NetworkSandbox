@@ -115,45 +115,38 @@ let activeTermKey = null;
 /* ------------------------------------------------------------ layout */
 function loadPositions(lab) {
   try {
-    const raw = localStorage.getItem("lab-gui-pos:" + lab.name);
+    const raw = localStorage.getItem("lab-gui-pos2:" + lab.name);
     if (raw) { positions[lab.name] = JSON.parse(raw); return; }
   } catch (e) {}
-  // Force-directed layout: springs on links, repulsion between nodes.
-  const W = 1000, H = 700, pos = {};
-  lab.nodes.forEach((n, i) => {
-    const a = (i / Math.max(1, lab.nodes.length)) * Math.PI * 2;
-    pos[n.name] = { x: W/2 + Math.cos(a) * 300, y: H/2 + Math.sin(a) * 220 };
+  // Deterministic layered layout (force layout collapsed nodes
+  // off-canvas): non-hosts in a middle row ordered by link BFS,
+  // hosts above/below near their connected switch.
+  const deg = {}; lab.nodes.forEach(n => deg[n.name] = 0);
+  for (const l of lab.links) { if (deg[l.a] !== undefined) deg[l.a]++; if (deg[l.b] !== undefined) deg[l.b]++; }
+  const core = lab.nodes.filter(n => n.type !== "host")
+    .sort((a, b) => deg[b.name] - deg[a.name]);
+  const hosts = lab.nodes.filter(n => n.type === "host");
+  const pos = {};
+  const spread = (i, n) => n <= 1 ? 0.5 : 0.14 + 0.72 * (i / (n - 1));
+  core.forEach((n, i) => pos[n.name] = { x: spread(i, core.length), y: 0.48 });
+  const perCore = {};
+  hosts.forEach((h, i) => {
+    const link = lab.links.find(l => l.a === h.name || l.b === h.name);
+    const peer = link ? (link.a === h.name ? link.b : link.a) : null;
+    const base = peer && pos[peer] ? pos[peer].x : spread(i, hosts.length);
+    const k = peer || "_"; perCore[k] = (perCore[k] || 0) + 1;
+    const slot = perCore[k] - 1;
+    pos[h.name] = {
+      x: Math.min(0.94, Math.max(0.06, base + (slot % 2 ? 0.09 : -0.09) * Math.ceil((slot + 1) / 2))),
+      y: slot % 2 ? 0.86 : 0.12,
+    };
   });
-  for (let iter = 0; iter < 400; iter++) {
-    const f = {}; lab.nodes.forEach(n => f[n.name] = {x:0, y:0});
-    for (const a of lab.nodes) for (const b of lab.nodes) {
-      if (a === b) continue;
-      let dx = pos[a.name].x - pos[b.name].x, dy = pos[a.name].y - pos[b.name].y;
-      let d2 = dx*dx + dy*dy + 1, d = Math.sqrt(d2);
-      const rep = 26000 / d2;
-      f[a.name].x += dx/d*rep; f[a.name].y += dy/d*rep;
-    }
-    for (const l of lab.links) {
-      if (!pos[l.a] || !pos[l.b]) continue;
-      let dx = pos[l.b].x - pos[l.a].x, dy = pos[l.b].y - pos[l.a].y;
-      let d = Math.sqrt(dx*dx + dy*dy) || 1;
-      const spring = (d - 230) * 0.02;
-      f[l.a].x += dx/d*spring*d/10; f[l.a].y += dy/d*spring*d/10;
-      f[l.b].x -= dx/d*spring*d/10; f[l.b].y -= dy/d*spring*d/10;
-    }
-    for (const n of lab.nodes) {
-      f[n.name].x += (W/2 - pos[n.name].x) * 0.004;
-      f[n.name].y += (H/2 - pos[n.name].y) * 0.004;
-      pos[n.name].x = Math.min(W-70, Math.max(70, pos[n.name].x + f[n.name].x));
-      pos[n.name].y = Math.min(H-55, Math.max(55, pos[n.name].y + f[n.name].y));
-    }
-  }
-  positions[lab.name] = {};
-  for (const n of lab.nodes)
-    positions[lab.name][n.name] = { x: pos[n.name].x / W, y: pos[n.name].y / H };
+  if (!core.length) lab.nodes.forEach((n, i) =>
+    pos[n.name] = { x: spread(i % 4, Math.min(4, lab.nodes.length)), y: i < 4 ? 0.3 : 0.7 });
+  positions[lab.name] = pos;
 }
 function savePositions() {
-  try { localStorage.setItem("lab-gui-pos:" + currentLab.name,
+  try { localStorage.setItem("lab-gui-pos2:" + currentLab.name,
     JSON.stringify(positions[currentLab.name])); } catch (e) {}
 }
 
@@ -514,7 +507,7 @@ async function boot() {
 }
 $("relayout").onclick = () => {
   if (!currentLab) return;
-  try { localStorage.removeItem("lab-gui-pos:" + currentLab.name); } catch (e) {}
+  try { localStorage.removeItem("lab-gui-pos2:" + currentLab.name); } catch (e) {}
   delete positions[currentLab.name];
   loadPositions(currentLab);
   render();
