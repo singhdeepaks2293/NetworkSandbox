@@ -1,0 +1,13 @@
+[package]
+name = "lab-gui"
+version = "0.1.0"
+edition = "2021"
+description = "EVE-NG-style topology GUI for containerlab: click a node, get its console. Std-only, no external crates."
+license = "MIT"
+
+[[bin]]
+name = "lab-gui"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 2
