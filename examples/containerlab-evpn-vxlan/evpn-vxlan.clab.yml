@@ -5,15 +5,14 @@ name: evpn-vxlan
 # NetworkSandbox router images (router/Dockerfile.eos / Dockerfile.iosxe).
 # See README.md in this folder.
 #
-# Capabilities: the routers need NET_RAW (AF_PACKET dataplane) +
-# NET_ADMIN (promiscuous RX), hosts need NET_ADMIN (addressing/MTU).
-# No cap field is set here on purpose: containerlab 0.57 rejects both
-# cap-add and privileged as node fields at parse time (both hit on
-# first host deploy 2026-12-09; cap-add exists in later releases).
-# The lab therefore relies on containerlab's default container
-# privileges on that version -- verified on the host via
-# docker inspect after deploy. On a newer containerlab, restore
-# cap-add NET_ADMIN / NET_RAW for least privilege.
+# Capabilities: routers get cap-add NET_ADMIN (promiscuous RX) +
+# NET_RAW (AF_PACKET dataplane), hosts NET_ADMIN (addressing/MTU) --
+# least privilege, no privileged containers. Needs a containerlab
+# with the cap-add node field: 0.57 rejects it (and privileged) at
+# parse time, and its bridge lookup also breaks on Docker 29, which
+# defers br-* creation until a container attaches -- both hit on
+# first host deploy 2026-12-09; host containerlab upgraded past
+# 0.57 the same day.
 #
 #   host1 10.10.1.11 --vlan10--\                       /--vlan10/110-- host2 10.10.1.12
 #   host3 10.10.1.13 --vlan10-- switch1 == switch2 == switch3
@@ -73,6 +72,9 @@ topology:
       cmd: daemon --tcp 2200 --config /data/eos-router-1/startup-config --hostname switch1 --ports eth1,eth2,eth3,eth4
       binds:
         - lab-state/switch1/startup-config:/data/eos-router-1/startup-config
+      cap-add:
+        - NET_ADMIN
+        - NET_RAW
       sysctls:
         net.ipv4.ip_forward: 0
         net.ipv4.conf.all.arp_ignore: 1
@@ -87,6 +89,9 @@ topology:
       cmd: daemon --tcp 2200 --config /data/eos-router-1/startup-config --hostname switch2 --ports eth1,eth2
       binds:
         - lab-state/switch2/startup-config:/data/eos-router-1/startup-config
+      cap-add:
+        - NET_ADMIN
+        - NET_RAW
       sysctls:
         net.ipv4.ip_forward: 0
         net.ipv4.conf.all.arp_ignore: 1
@@ -101,6 +106,9 @@ topology:
       cmd: daemon --tcp 2201 --config /data/iosxe-router-1/startup-config --hostname switch3 --ports eth1,eth2,eth3
       binds:
         - lab-state/switch3/startup-config:/data/iosxe-router-1/startup-config
+      cap-add:
+        - NET_ADMIN
+        - NET_RAW
       sysctls:
         net.ipv4.ip_forward: 0
         net.ipv4.conf.all.arp_ignore: 1
@@ -113,26 +121,36 @@ topology:
       kind: linux
       image: alpine:3.19
       cmd: sleep infinity
+      cap-add:
+        - NET_ADMIN
 
     host2:
       kind: linux
       image: alpine:3.19
       cmd: sleep infinity
+      cap-add:
+        - NET_ADMIN
 
     host3:
       kind: linux
       image: alpine:3.19
       cmd: sleep infinity
+      cap-add:
+        - NET_ADMIN
 
     host4:
       kind: linux
       image: alpine:3.19
       cmd: sleep infinity
+      cap-add:
+        - NET_ADMIN
 
     host5:
       kind: linux
       image: alpine:3.19
       cmd: sleep infinity
+      cap-add:
+        - NET_ADMIN
 
   links:
     - endpoints: ["switch1:eth1", "switch2:eth1"]
