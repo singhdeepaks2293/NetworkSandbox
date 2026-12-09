@@ -1,0 +1,94 @@
+name: overeng-evpn
+
+# The most ridiculously over-engineered way to ping between two hosts
+# in the same subnet (packetswitch / Suresh Vina challenge):
+#   host1 10.10.1.11 -- switch1 == switch2 == switch3 -- host2 10.10.1.12
+# eBGP /31 underlay + OSPF in parallel + PIM-SM + BFD + EVPN/VXLAN
+# overlay + VARP anycast gateway + VRRP/HSRP on the underlay + GRE
+# tunnel between VTEPs + dummy VRF/VNI + ACL/QoS/PBR/route-maps/
+# redistribution with community rewrite + IPv6 addressing nobody uses.
+# Only REAL router-core features; see README for the excluded list.
+#
+# switch1/switch2 EOS image, switch3 IOS-XE image (existing router
+# images, tcpdump+ping inside). eth0 = containerlab management.
+# Consoles: telnet 127.0.0.1 2261/2262/2263 (no login).
+# Boot configs bind from lab-state/ copies (daemon autosaves there);
+# use ./start-lab.sh, not bare containerlab deploy.
+# Mgmt subnet 172.24.23.0/24 (20=evpn, 21=drones, 22=junos labs).
+mgmt:
+  network: clab-overeng-evpn
+  ipv4-subnet: 172.24.23.0/24
+  ipv6-subnet: 2001:172:24:23::/64
+
+topology:
+  nodes:
+    switch1:
+      kind: linux
+      image: networksandbox-router-eos:latest
+      cmd: daemon --tcp 2200 --config /data/eos-router-1/startup-config --hostname switch1 --ports eth1,eth2
+      binds:
+        - lab-state/switch1/startup-config:/data/eos-router-1/startup-config
+      cap-add:
+        - NET_ADMIN
+        - NET_RAW
+      sysctls:
+        net.ipv4.ip_forward: 0
+        net.ipv4.conf.all.arp_ignore: 1
+        net.ipv4.conf.all.rp_filter: 0
+        net.ipv6.conf.all.forwarding: 0
+      ports:
+        - 2261:2200
+
+    switch2:
+      kind: linux
+      image: networksandbox-router-eos:latest
+      cmd: daemon --tcp 2200 --config /data/eos-router-1/startup-config --hostname switch2 --ports eth1,eth2
+      binds:
+        - lab-state/switch2/startup-config:/data/eos-router-1/startup-config
+      cap-add:
+        - NET_ADMIN
+        - NET_RAW
+      sysctls:
+        net.ipv4.ip_forward: 0
+        net.ipv4.conf.all.arp_ignore: 1
+        net.ipv4.conf.all.rp_filter: 0
+        net.ipv6.conf.all.forwarding: 0
+      ports:
+        - 2262:2200
+
+    switch3:
+      kind: linux
+      image: networksandbox-router-iosxe:latest
+      cmd: daemon --tcp 2201 --config /data/iosxe-router-1/startup-config --hostname switch3 --ports eth1,eth2
+      binds:
+        - lab-state/switch3/startup-config:/data/iosxe-router-1/startup-config
+      cap-add:
+        - NET_ADMIN
+        - NET_RAW
+      sysctls:
+        net.ipv4.ip_forward: 0
+        net.ipv4.conf.all.arp_ignore: 1
+        net.ipv4.conf.all.rp_filter: 0
+        net.ipv6.conf.all.forwarding: 0
+      ports:
+        - 2263:2201
+
+    host1:
+      kind: linux
+      image: alpine:3.19
+      cmd: sleep infinity
+      cap-add:
+        - NET_ADMIN
+
+    host2:
+      kind: linux
+      image: alpine:3.19
+      cmd: sleep infinity
+      cap-add:
+        - NET_ADMIN
+
+  links:
+    - endpoints: ["switch1:eth1", "switch2:eth1"]
+    - endpoints: ["switch2:eth2", "switch3:eth1"]
+    - endpoints: ["switch1:eth2", "host1:eth1"]
+    - endpoints: ["switch3:eth2", "host2:eth1"]
