@@ -312,7 +312,6 @@ class Term {
     this.root.appendChild(this.kbd);
     $("terms").appendChild(this.root);
     this.kbd.addEventListener("keydown", (ev) => this.onKey(ev));
-    this.pre.addEventListener("keydown", (ev) => this.onKey(ev));
     this.root.addEventListener("pointerdown", () => this.focus());
     this.kbd.addEventListener("paste", (ev) => {
       ev.preventDefault();
@@ -360,6 +359,8 @@ class Term {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(data);
   }
   onKey(ev) {
+    if (ev.__labGuiHandled) return;
+    ev.__labGuiHandled = true;
     const k = ev.key;
     let out = null;
     if (ev.ctrlKey && !ev.altKey && !ev.metaKey) {
