@@ -1450,6 +1450,20 @@ impl Router {
         for g in &self.ha.groups {
             out.push((g.virtual_ip, g.if_index, g.virtual_mac(), None));
         }
+        // VARP anycast addresses (EOS): Active virtual IPs are local
+        // addresses answered with the shared virtual MAC. Without
+        // this, ARP for the anycast gateway went unanswered on the
+        // wire (overeng lab capture, 2026-12-10).
+        for vi in &self.varp.interfaces {
+            let vmac = self.varp.virtual_mac(vi.if_index);
+            for a in &vi.addresses {
+                if a.state == crate::varp::VarpAddrState::Active {
+                    if let Some(ip) = a.ipv4 {
+                        out.push((ip, vi.if_index, vmac, None));
+                    }
+                }
+            }
+        }
         out
     }
 

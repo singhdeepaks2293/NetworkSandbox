@@ -603,6 +603,26 @@ pub fn tick(rt: &mut Router, io: &Io, now: Instant) {
         crate::ha::HaState::send_out(io, &out);
     }
     rt.ha.tick_io(io, now);
+    // VARP: sync virtual-address activation with real link state
+    // (gratuitous ARP on activation). Previously never wired, so
+    // VARP addresses stayed Inactive and ARP went unanswered.
+    {
+        let ups: Vec<(usize, bool)> = rt
+            .interfaces
+            .iter()
+            .map(|i| (i.index, i.oper_up()))
+            .collect();
+        let mut out = Vec::new();
+        for (idx, up) in ups {
+            if rt.varp.interface(idx).is_some() {
+                rt.varp.set_link_up(idx, up, &mut out);
+                if up {
+                    rt.varp.activate(idx, &mut out);
+                }
+            }
+        }
+        crate::ha::HaState::send_out(io, &out);
+    }
     rt.nat.expire(now);
     // LLDP advertisements (IEEE 802.1AB): only when the feature is
     // enabled, on oper-up interfaces with LLDP transmit on.

@@ -42,3 +42,19 @@ and record per-stage results here, pass or fail.
 - Fix: asserts now check VRRP/HSRP active state + hellos received,
   and ACL presence (applied inbound; no counter rendered).
 - Verification capture/rerun: pending rerun after this fix.
+
+## Entry 2 — anycast gateway ARP unanswered (2026-12-10 02:07 IST)
+- Symptom: rerun 52 PASS / 2 FAIL; host1->10.10.1.1 VARP ping
+  100% loss, neigh FAILED (passed in first run's parallel script
+  variant, failed in full script).
+- Capture evidence: switch1 eth2 (host-facing), arp/icmp:
+  6 ARP who-has 10.10.1.1 from host1, 3 from host2 (via VXLAN),
+  zero replies, zero ICMP. Requests reach switch1; nothing answers.
+- Root cause: VARP was config/show only on the wire path.
+  own_ipv4s() included HA VIPs but not VARP virtual IPs, and the
+  dataplane tick never called varp.set_link_up/activate, so
+  addresses stayed Inactive forever.
+- Fix: own_ipv4s includes Active VARP IPv4 with shared virtual
+  MAC; dataplane tick syncs VARP activation with oper link state
+  (gratuitous ARP on activation). router-core 1109/0.
+- Verification capture: pending redeploy + rerun.
