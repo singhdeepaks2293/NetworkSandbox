@@ -83,6 +83,14 @@ fn is_our_mac(rt: &Router, mac: [u8; 6]) -> bool {
     mac == rt.system_mac
         || rt.interfaces.iter().any(|i| i.mac == mac)
         || rt.vxlan.vnis.values().any(|v| v.gateway_mac == Some(mac))
+        // VARP anycast + HA (VRRP/HSRP) virtual MACs are ours: frames
+        // to them must reach L3, not flood as unknown unicast
+        // (overeng capture 2026-12-10: ARP answered, ICMP flooded).
+        || rt.varp.interfaces.iter().any(|vi| {
+            vi.addresses.iter().any(|a| a.state == crate::varp::VarpAddrState::Active)
+                && rt.varp.virtual_mac(vi.if_index) == mac
+        })
+        || rt.ha.groups.iter().any(|g| g.virtual_mac() == mac)
 }
 
 /// Hashed UDP source port for VXLAN (RFC 7348 §5: hash of the inner

@@ -1,0 +1,17 @@
+{"ts": "2026-12-09T20:53:15+0000", "kind": "listening", "proto": "syslog", "addr": "0.0.0.0:5514"}
+{"ts": "2026-12-09T20:53:15+0000", "kind": "listening", "proto": "snmp-trap", "addr": "0.0.0.0:1162"}
+{"ts": "2026-12-09T20:53:15+0000", "kind": "unit", "check": "trap-ber-parser", "result": "PASS"}
+{"ts": "2026-12-09T20:53:15+0000", "kind": "claim", "worker": "parser", "task": "7e10ed2c911c", "type": "collect", "device": "switch1"}
+{"ts": "2026-12-09T20:53:15+0000", "kind": "complete", "worker": "parser", "task": "7e10ed2c911c", "type": "collect"}
+{"ts": "2026-12-09T20:53:15+0000", "kind": "claim", "worker": "analyst", "task": "6d4bd3f36493", "type": "diagnose", "device": "switch1"}
+{"ts": "2026-12-09T20:53:15+0000", "kind": "complete", "worker": "analyst", "task": "6d4bd3f36493", "type": "diagnose"}
+{"ts": "2026-12-09T20:53:16+0000", "kind": "inject", "packets": "5xLINK-3-UPDOWN,1xlinkDown-trap,1xSYS-5-CONFIG_I", "chat": "backup switch1"}
+{"ts": "2026-12-09T20:53:16+0000", "kind": "claim", "worker": "parser", "task": "a14c122af6ac", "type": "collect", "device": "switch1"}
+{"ts": "2026-12-09T20:53:16+0000", "kind": "complete", "worker": "parser", "task": "a14c122af6ac", "type": "collect"}
+{"ts": "2026-12-09T20:53:16+0000", "kind": "claim", "worker": "scout", "task": "0876693ec97c", "type": "backup", "device": "switch1"}
+{"ts": "2026-12-09T20:53:16+0000", "kind": "complete", "worker": "scout", "task": "0876693ec97c", "type": "backup"}
+{"ts": "2026-12-09T20:53:16+0000", "kind": "claim", "worker": "scout", "task": "710c13d0f437", "type": "backup", "device": "switch1"}
+{"ts": "2026-12-09T20:53:16+0000", "kind": "complete", "worker": "scout", "task": "710c13d0f437", "type": "backup"}
+{"ts": "2026-12-09T20:53:16+0000", "kind": "claim", "worker": "analyst", "task": "fbd8217be64e", "type": "diagnose", "device": "switch1"}
+{"ts": "2026-12-09T20:53:16+0000", "kind": "complete", "worker": "analyst", "task": "fbd8217be64e", "type": "diagnose"}
+{"ts": "2026-12-09T20:53:22+0000", "kind": "metrics", "events": 8, "deduped": 4, "storms": 0, "tasks_created": 6, "retries": 0, "approvals": 0, "rejected": 0}

@@ -58,3 +58,14 @@ and record per-stage results here, pass or fail.
   MAC; dataplane tick syncs VARP activation with oper link state
   (gratuitous ARP on activation). router-core 1109/0.
 - Verification capture: pending redeploy + rerun.
+
+## Entry 3 — VARP ARP fixed, ICMP flooded (2026-12-10 02:30 IST)
+- Rerun 53 PASS / 1 FAIL. Capture eth2: ARP Reply 10.10.1.1
+  is-at 00:1c:73:00:00:99 (VARP fix works), ICMP echo requests
+  arrive, no replies. Underlay 63 VXLAN packets.
+- Root cause: bridge is_our_mac() knew system/interface/gateway
+  MACs but not VARP/HA virtual MACs, so ICMP to the anycast MAC
+  flooded as unknown unicast and never reached L3.
+- Fix: is_our_mac includes Active VARP virtual MAC + HA group
+  virtual MACs.
+- Verification capture: pending redeploy + rerun.
