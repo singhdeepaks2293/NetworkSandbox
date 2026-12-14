@@ -14,8 +14,8 @@
 //! here), ECDH P-256, AES-256-CTR + HMAC-SHA-256 (SSH), TLS 1.2
 //! ECDHE-ECDSA-AES128/256-GCM-SHA256. Honest limits: SSH offers only
 //! ecdh-sha2-nistp256 + ecdsa-sha2-nistp256 + aes256-ctr +
-//! hmac-sha2-256, password auth only (no publickey, no
-//! keyboard-interactive, no forwarding/agent/X11, one session
+//! hmac-sha2-256, password + keyboard-interactive auth (no
+//! publickey, no forwarding/agent/X11, one session
 //! channel); TLS is 1.2 only, ECDSA cert only, no client certs, no
 //! session resumption. Keys persist beside the startup-config
 //! (0600) so fingerprints are stable across restarts.
@@ -48,7 +48,14 @@ pub struct MgmtState {
     pub ssh_host_key: Option<Vec<u8>>,
     pub tls_key: Option<Vec<u8>>,
     pub ssh_connections: u64,
+    pub ssh_auth_attempts: u64,
     pub ssh_auth_failures: u64,
+    pub ssh_auth_successes: u64,
+    pub ssh_last_auth_user: String,
+    pub ssh_last_auth_method: String,
+    /// Extra eAPI cert SANs, `ip:<addr>` / `dns:<name>`
+    /// (`management api http-commands` / `certificate san ...`).
+    pub cert_sans: Vec<String>,
     pub api_requests: u64,
     pub api_auth_failures: u64,
     pub snmp_kernel_requests: u64,
@@ -66,7 +73,12 @@ impl Default for MgmtState {
             ssh_host_key: None,
             tls_key: None,
             ssh_connections: 0,
+            ssh_auth_attempts: 0,
             ssh_auth_failures: 0,
+            ssh_auth_successes: 0,
+            ssh_last_auth_user: String::new(),
+            ssh_last_auth_method: String::new(),
+            cert_sans: Vec::new(),
             api_requests: 0,
             api_auth_failures: 0,
             snmp_kernel_requests: 0,
@@ -89,12 +101,17 @@ impl MgmtState {
                 "   shutdown".to_string()
             });
         }
-        if self.api_enabled || self.api_https_port != 443 {
+        if self.api_enabled || self.api_https_port != 443 || !self.cert_sans.is_empty() {
             out.push("management api http-commands".to_string());
             if self.api_https_port != 443 {
                 out.push(format!("   protocol https port {}", self.api_https_port));
             } else {
                 out.push("   protocol https".to_string());
+            }
+            for san in &self.cert_sans {
+                if let Some((kind, value)) = san.split_once(':') {
+                    out.push(format!("   certificate san {} {}", kind, value));
+                }
             }
             out.push(if self.api_enabled {
                 "   no shutdown".to_string()
@@ -675,12 +692,54 @@ fn serve_ssh_inner(
                 let _svc = r.string();
                 let method = String::from_utf8_lossy(&r.string().unwrap_or_default()).to_string();
                 let mut ok = None;
+                let mut counted = false;
                 if method == "password" {
                     let _change = r.boolean();
                     let password =
                         String::from_utf8_lossy(&r.string().unwrap_or_default()).to_string();
+                    counted = true;
                     let guard = rt.lock().map_err(|_| "lock")?;
                     ok = authenticate(&guard, &user, &password);
+                } else if method == "keyboard-interactive" {
+                    // RFC 4256: one Password prompt, echo off.
+                    let _lang = r.string();
+                    let _submethods = r.string();
+                    let mut info = vec![60u8];
+                    ssh_string(&mut info, b"");
+                    ssh_string(&mut info, b"");
+                    ssh_string(&mut info, b"");
+                    info.extend_from_slice(&1u32.to_be_bytes());
+                    ssh_string(&mut info, b"Password: ");
+                    info.push(0);
+                    conn.send_packet(&info)?;
+                    let resp = conn.recv_packet()?;
+                    if resp.first() == Some(&61) {
+                        let mut rr = Reader { buf: &resp[1..], pos: 0 };
+                        let n = rr.u32().unwrap_or(0);
+                        if n >= 1 {
+                            let password = String::from_utf8_lossy(
+                                &rr.string().unwrap_or_default(),
+                            )
+                            .to_string();
+                            counted = true;
+                            let guard = rt.lock().map_err(|_| "lock")?;
+                            ok = authenticate(&guard, &user, &password);
+                        }
+                    }
+                }
+                // publickey query / none / unknown: plain failure
+                // reply, connection stays up for password auth.
+                if counted {
+                    if let Ok(mut guard) = rt.lock() {
+                        guard.mgmt.ssh_auth_attempts += 1;
+                        guard.mgmt.ssh_last_auth_user = user.clone();
+                        guard.mgmt.ssh_last_auth_method = method.clone();
+                        if ok.is_some() {
+                            guard.mgmt.ssh_auth_successes += 1;
+                        } else {
+                            guard.mgmt.ssh_auth_failures += 1;
+                        }
+                    }
                 }
                 match ok {
                     Some(level) => {
@@ -688,14 +747,11 @@ fn serve_ssh_inner(
                         authed = Some((user, level));
                     }
                     None => {
-                        if method == "password" {
+                        if counted {
                             attempts += 1;
-                            if let Ok(mut guard) = rt.lock() {
-                                guard.mgmt.ssh_auth_failures += 1;
-                            }
                         }
                         let mut resp = vec![51u8];
-                        ssh_string(&mut resp, b"password");
+                        ssh_string(&mut resp, b"password,keyboard-interactive");
                         resp.push(0);
                         conn.send_packet(&resp)?;
                         if attempts >= 6 {
@@ -718,6 +774,7 @@ fn serve_ssh_inner(
     let mut client_chan: u32 = 0;
     let mut shell = false;
     let mut line_buf: Vec<u8> = Vec::new();
+    let mut prev_cr = false;
     loop {
         let pkt = match conn.recv_packet() {
             Ok(p) => p,
@@ -812,9 +869,14 @@ fn serve_ssh_inner(
                 for &b in &data {
                     match b {
                         b'\r' | b'\n' => {
-                            if b == b'\n' && line_buf.is_empty() {
+                            // LF right after CR is the same Enter.
+                            // A bare LF (Netmiko RETURN) on an empty
+                            // line must re-prompt (find_prompt).
+                            if b == b'\n' && prev_cr {
+                                prev_cr = false;
                                 continue;
                             }
+                            prev_cr = b == b'\r';
                             send_channel_data(&mut conn, client_chan, b"\r\n")?;
                             let line = String::from_utf8_lossy(&line_buf).to_string();
                             line_buf.clear();
@@ -848,6 +910,7 @@ fn serve_ssh_inner(
                             }
                         }
                         _ => {
+                            prev_cr = false;
                             line_buf.push(b);
                             send_channel_data(&mut conn, client_chan, &[b])?;
                         }
@@ -913,7 +976,35 @@ fn name_cn(cn: &str) -> Vec<u8> {
     der_tlv(0x30, &der_tlv(0x31, &attr))
 }
 
+/// Local IPv4 addresses for cert SANs: primary egress address via
+/// a connected UDP socket (no traffic sent) — in the lab container
+/// this is the management IP Molecule dials.
+fn local_ipv4s() -> Vec<[u8; 4]> {
+    let mut out = vec![[127, 0, 0, 1]];
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("8.8.8.8:53").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                if let std::net::IpAddr::V4(v4) = addr.ip() {
+                    let octets = v4.octets();
+                    if !out.contains(&octets) {
+                        out.push(octets);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn self_signed_cert(private: &[u8], hostname: &str) -> Result<Vec<u8>, String> {
+    self_signed_cert_sans(private, hostname, &[])
+}
+
+pub fn self_signed_cert_sans(
+    private: &[u8],
+    hostname: &str,
+    extra_sans: &[String],
+) -> Result<Vec<u8>, String> {
     let sig_alg = der_tlv(0x30, &oid(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]));
     let name = name_cn(hostname);
     let validity = der_tlv(
@@ -935,15 +1026,27 @@ pub fn self_signed_cert(private: &[u8], hostname: &str) -> Result<Vec<u8>, Strin
     let mut point_bits = vec![0u8];
     point_bits.extend(public_point(private)?);
     let spki = der_tlv(0x30, &[spki_alg, der_tlv(0x03, &point_bits)].concat());
-    // SAN: dNSName hostname + iPAddress 127.0.0.1
-    let san_value = der_tlv(
-        0x30,
-        &[
-            der_tlv(0x82, hostname.as_bytes()),
-            der_tlv(0x87, &[127, 0, 0, 1]),
-        ]
-        .concat(),
-    );
+    // SAN: dNSName hostname + configured SANs + local IPs
+    // (incl. 127.0.0.1 and the mgmt egress IP) so tlsVerify=true
+    // by IP can succeed.
+    let mut san_entries = vec![der_tlv(0x82, hostname.as_bytes())];
+    for san in extra_sans {
+        if let Some((kind, value)) = san.split_once(':') {
+            match kind {
+                "ip" => {
+                    if let Ok(v4) = value.parse::<std::net::Ipv4Addr>() {
+                        san_entries.push(der_tlv(0x87, &v4.octets()));
+                    }
+                }
+                "dns" => san_entries.push(der_tlv(0x82, value.as_bytes())),
+                _ => {}
+            }
+        }
+    }
+    for ip in local_ipv4s() {
+        san_entries.push(der_tlv(0x87, &ip));
+    }
+    let san_value = der_tlv(0x30, &san_entries.concat());
     let san_ext = der_tlv(
         0x30,
         &[oid(&[0x55, 0x1d, 0x11]), der_tlv(0x04, &san_value)].concat(),
@@ -1069,7 +1172,7 @@ fn handshake_msg(typ: u8, body: &[u8]) -> Vec<u8> {
 }
 
 /// TLS handshake; returns established connection.
-fn tls_accept(stream: TcpStream, tls_key: &[u8], hostname: &str) -> Result<TlsConn, String> {
+fn tls_accept(stream: TcpStream, tls_key: &[u8], hostname: &str, cert_sans: &[String]) -> Result<TlsConn, String> {
     let mut conn = TlsConn {
         stream,
         key_len: 16,
@@ -1130,7 +1233,7 @@ fn tls_accept(stream: TcpStream, tls_key: &[u8], hostname: &str) -> Result<TlsCo
     transcript.extend_from_slice(&sh_msg);
     conn.send_record(22, &sh_msg)?;
     // Certificate
-    let cert = self_signed_cert(tls_key, hostname)?;
+    let cert = self_signed_cert_sans(tls_key, hostname, cert_sans)?;
     let mut cert_body = Vec::new();
     let total = cert.len() + 3;
     cert_body.push((total >> 16) as u8);
@@ -1227,44 +1330,89 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-/// Extract string array for "cmds" and scalar fields from eAPI JSON
-/// (deliberately small parser: objects/arrays/strings/numbers as
-/// produced by Arista clients; not a general JSON library).
-fn parse_eapi(body: &str) -> Option<(Vec<String>, String, String)> {
+/// One eAPI command: bare string, or {"cmd": ..., "input": ...}.
+#[derive(Debug, PartialEq)]
+struct EapiCmd {
+    cmd: String,
+    input: Option<String>,
+}
+
+/// Extract the "cmds" array from eAPI JSON. Handles both Arista
+/// forms: bare strings and {"cmd": "...", "input": "..."} objects
+/// (the enable-with-password form). Object keys/values other than
+/// cmd/input are ignored — never executed as commands.
+fn parse_eapi(body: &str) -> Option<(Vec<EapiCmd>, String, String)> {
     let cmds_at = body.find("\"cmds\"")?;
     let rest = &body[cmds_at..];
     let start = rest.find('[')?;
-    let mut cmds = Vec::new();
     let chars: Vec<char> = rest[start..].chars().collect();
+    let mut cmds = Vec::new();
     let mut i = 1;
+    fn read_string(chars: &[char], i: &mut usize) -> String {
+        // chars[*i] == '"'
+        let mut out = String::new();
+        *i += 1;
+        while *i < chars.len() && chars[*i] != '"' {
+            if chars[*i] == '\\' && *i + 1 < chars.len() {
+                *i += 1;
+                match chars[*i] {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    other => out.push(other),
+                }
+            } else {
+                out.push(chars[*i]);
+            }
+            *i += 1;
+        }
+        *i += 1; // closing quote
+        out
+    }
     while i < chars.len() {
         match chars[i] {
             ']' => break,
             '"' => {
-                let mut s = String::new();
+                let cmd = read_string(&chars, &mut i);
+                cmds.push(EapiCmd { cmd, input: None });
+            }
+            '{' => {
                 i += 1;
-                while i < chars.len() && chars[i] != '"' {
-                    if chars[i] == '\\' && i + 1 < chars.len() {
-                        i += 1;
-                        match chars[i] {
-                            'n' => s.push('\n'),
-                            't' => s.push('\t'),
-                            'r' => s.push('\r'),
-                            other => s.push(other),
+                let mut cmd = String::new();
+                let mut input = None;
+                while i < chars.len() && chars[i] != '}' {
+                    if chars[i] == '"' {
+                        let key = read_string(&chars, &mut i);
+                        while i < chars.len() && chars[i] != ':' && chars[i] != '}' {
+                            i += 1;
+                        }
+                        if i < chars.len() && chars[i] == ':' {
+                            i += 1;
+                            while i < chars.len() && chars[i].is_whitespace() {
+                                i += 1;
+                            }
+                            if i < chars.len() && chars[i] == '"' {
+                                let value = read_string(&chars, &mut i);
+                                match key.as_str() {
+                                    "cmd" => cmd = value,
+                                    "input" => input = Some(value),
+                                    _ => {}
+                                }
+                            }
                         }
                     } else {
-                        s.push(chars[i]);
+                        i += 1;
                     }
-                    i += 1;
                 }
-                cmds.push(s);
+                i += 1; // '}'
+                if !cmd.is_empty() {
+                    cmds.push(EapiCmd { cmd, input });
+                }
             }
-            _ => {}
+            _ => i += 1,
         }
-        i += 1;
     }
     let format = if body.contains("\"text\"") && body.find("\"format\"").is_some() {
-        // crude but bounded: look after "format"
         let f = &body[body.find("\"format\"").unwrap()..];
         if f[..f.len().min(40)].contains("text") { "text" } else { "json" }
     } else {
@@ -1273,6 +1421,42 @@ fn parse_eapi(body: &str) -> Option<(Vec<String>, String, String)> {
     .to_string();
     let id = extract_id(body);
     Some((cmds, format, id))
+}
+
+/// Structured JSON result for format=json (Arista shape) for the
+/// commands collectors parse; other commands return {"output":...}.
+fn eapi_json_result(cmd: &str, text: &str, hostname: &str) -> String {
+    let norm = cmd.trim().to_ascii_lowercase();
+    if norm == "show hostname" {
+        return format!(
+            "{{\"hostname\":\"{}\",\"fqdn\":\"{}\"}}",
+            json_escape(hostname),
+            json_escape(hostname)
+        );
+    }
+    if norm == "show version" {
+        let field = |label: &str| -> String {
+            text.lines()
+                .find(|l| l.starts_with(label))
+                .map(|l| l[label.len()..].trim().to_string())
+                .unwrap_or_default()
+        };
+        return format!(
+            "{{\"modelName\":\"{}\",\"serialNumber\":\"{}\",\"systemMacAddress\":\"{}\",\"version\":\"{}\",\"architecture\":\"{}\",\"internalVersion\":\"{}\",\"output\":\"{}\"}}",
+            json_escape(text.lines().next().unwrap_or("")),
+            json_escape(&field("Serial number:")),
+            json_escape(&field("System MAC address:")),
+            json_escape(&field("Software image version:")),
+            json_escape(&field("Architecture:")),
+            json_escape(&field("Internal build version:")),
+            json_escape(text)
+        );
+    }
+    if text.is_empty() {
+        "{}".to_string()
+    } else {
+        format!("{{\"output\":\"{}\"}}", json_escape(text))
+    }
 }
 
 fn extract_id(body: &str) -> String {
@@ -1294,16 +1478,16 @@ fn extract_id(body: &str) -> String {
 pub fn serve_https(stream: TcpStream, rt: Shared, io: Arc<Io>) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-    let (tls_key, hostname) = {
+    let (tls_key, hostname, cert_sans) = {
         let mut guard = match rt.lock() {
             Ok(g) => g,
             Err(_) => return,
         };
         ensure_keys(&mut guard);
-        (guard.mgmt.tls_key.clone(), guard.hostname.clone())
+        (guard.mgmt.tls_key.clone(), guard.hostname.clone(), guard.mgmt.cert_sans.clone())
     };
     let Some(tls_key) = tls_key else { return };
-    let mut conn = match tls_accept(stream, &tls_key, &hostname) {
+    let mut conn = match tls_accept(stream, &tls_key, &hostname, &cert_sans) {
         Ok(c) => c,
         Err(e) => {
             if let Ok(mut guard) = rt.lock() {
@@ -1381,32 +1565,56 @@ pub fn serve_https(stream: TcpStream, rt: Shared, io: Arc<Io>) {
                     sess.mode = crate::cli::Mode::PrivExec;
                     sess.privilege = 15;
                 }
-                let mut results = Vec::new();
-                let mut error: Option<String> = None;
-                for cmd in &cmds {
-                    let out = run_cli_line(&rt, &io, &mut sess, cmd);
+                let hostname = {
+                    let guard = rt.lock().map(|g| g.hostname.clone()).unwrap_or_default();
+                    guard
+                };
+                let mut results: Vec<String> = Vec::new();
+                let mut error: Option<(usize, String, String)> = None;
+                for (idx, ecmd) in cmds.iter().enumerate() {
+                    let out = if ecmd.cmd.trim() == "enable" && level >= 15 {
+                        Vec::new() // already privileged: Arista succeeds silently
+                    } else if ecmd.cmd.trim() == "enable" {
+                        let mut out = run_cli_line(&rt, &io, &mut sess, "enable");
+                        if let Some(input) = &ecmd.input {
+                            if sess.pending.is_some() {
+                                out = run_cli_line(&rt, &io, &mut sess, input);
+                            }
+                        }
+                        out.into_iter().filter(|l| l != "Password:").collect()
+                    } else {
+                        run_cli_line(&rt, &io, &mut sess, &ecmd.cmd)
+                    };
                     if out.iter().any(|l| l.starts_with('%')) {
-                        error = Some(out.join("\n"));
+                        error = Some((idx, ecmd.cmd.clone(), out.join("\n")));
                         break;
                     }
                     let text = out.join("\n");
                     if format == "text" {
                         results.push(format!("{{\"output\":\"{}\"}}", json_escape(&text)));
-                    } else if text.is_empty() {
-                        results.push("{}".to_string());
                     } else {
-                        results.push(format!("{{\"output\":\"{}\"}}", json_escape(&text)));
+                        results.push(eapi_json_result(&ecmd.cmd, &text, &hostname));
                     }
                 }
                 match error {
-                    Some(e) => (
-                        "200 OK",
-                        format!(
-                            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":1000,\"message\":\"CLI command error\",\"data\":[{{\"errors\":[\"{}\"]}}]}}}}",
-                            id,
-                            json_escape(&e)
-                        ),
-                    ),
+                    Some((idx, cmd, e)) => {
+                        // Arista shape: data carries per-command
+                        // results up to the failure, then errors.
+                        let mut data = results.clone();
+                        data.push(format!("{{\"errors\":[\"{}\"]}}", json_escape(&e)));
+                        (
+                            "200 OK",
+                            format!(
+                                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":1002,\"message\":\"CLI command {} of {} '{}' failed: {}\",\"data\":[{}]}}}}",
+                                id,
+                                idx + 1,
+                                cmds.len(),
+                                json_escape(&cmd),
+                                json_escape(&e),
+                                data.join(",")
+                            ),
+                        )
+                    }
                     None => (
                         "200 OK",
                         format!(
@@ -1608,8 +1816,9 @@ pub fn show_lines(rt: &Router, what: &str) -> Vec<String> {
                     .map(|k| ssh_fingerprint(k))
                     .unwrap_or_else(|| "(generated on first enable)".to_string())
             ),
-            "Algorithms: kex ecdh-sha2-nistp256, cipher aes256-ctr, mac hmac-sha2-256, password auth".to_string(),
-            format!("Connections: {}, auth failures: {}", rt.mgmt.ssh_connections, rt.mgmt.ssh_auth_failures),
+            "Algorithms: kex ecdh-sha2-nistp256, cipher aes256-ctr, mac hmac-sha2-256, password + keyboard-interactive auth".to_string(),
+            format!("Connections: {}, auth attempts: {}, successes: {}, failures: {}", rt.mgmt.ssh_connections, rt.mgmt.ssh_auth_attempts, rt.mgmt.ssh_auth_successes, rt.mgmt.ssh_auth_failures),
+            format!("Last auth: user {} via {}", if rt.mgmt.ssh_last_auth_user.is_empty() { "(none)" } else { &rt.mgmt.ssh_last_auth_user }, if rt.mgmt.ssh_last_auth_method.is_empty() { "-" } else { &rt.mgmt.ssh_last_auth_method }),
         ],
         "api" => vec![
             format!("eAPI https: {}", if rt.mgmt.api_enabled { "enabled" } else { "disabled" }),
@@ -1764,6 +1973,96 @@ mod tests {
             .output()
             .unwrap();
         assert!(String::from_utf8_lossy(&out.stdout).contains("authentication"));
+    }
+
+    #[test]
+    fn eapi_parse_cmd_objects_and_collect_payload() {
+        // Molecule collect shape: enable object + show commands.
+        let body = r#"{"jsonrpc":"2.0","method":"runCmds","params":{"version":1,"cmds":[{"cmd":"enable","input":"secretpw"},"show hostname","show version","show inventory","show ip interface brief"],"format":"text"},"id":"EapiExplorer-1"}"#;
+        let (cmds, format, id) = parse_eapi(body).unwrap();
+        assert_eq!(format, "text");
+        assert_eq!(id, "\"EapiExplorer-1\"");
+        assert_eq!(cmds.len(), 5);
+        assert_eq!(cmds[0].cmd, "enable");
+        assert_eq!(cmds[0].input.as_deref(), Some("secretpw"));
+        assert_eq!(cmds[1].cmd, "show hostname");
+        // keys/values are never executed as commands
+        assert!(!cmds.iter().any(|c| c.cmd == "cmd" || c.cmd == "input" || c.cmd == "secretpw"));
+    }
+
+    #[test]
+    fn collect_commands_and_terminal_width() {
+        let (rt, io) = test_router();
+        let mut guard = rt.lock().unwrap();
+        for cmd in ["show hostname", "show version", "show inventory", "show ip interface brief"] {
+            let out = crate::cli::execute(&mut guard, &io, cmd);
+            assert!(!out.iter().any(|l| l.starts_with('%')), "{} -> {:?}", cmd, out);
+            assert!(!out.is_empty(), "{}", cmd);
+        }
+        let out = crate::cli::execute(&mut guard, &io, "show hostname");
+        assert!(out.iter().any(|l| l == "Hostname: switch1"), "{:?}", out);
+        // Netmiko arista_eos session_preparation waits for this.
+        let out = crate::cli::execute(&mut guard, &io, "terminal width 511");
+        assert_eq!(out, vec!["Width set to 511".to_string()]);
+        // sha512 hash-only secret provisioning
+        let hash = crate::sha::sha512(b"vaultpw");
+        let hex: String = hash.iter().map(|b| format!("{:02x}", b)).collect();
+        crate::cli::execute(&mut guard, &io, "configure terminal");
+        let out = crate::cli::execute(
+            &mut guard,
+            &io,
+            &format!("username molecule privilege 15 secret sha512 sha512${}", hex),
+        );
+        assert!(!out.iter().any(|l| l.starts_with('%')), "{:?}", out);
+        crate::cli::execute(&mut guard, &io, "end");
+        assert_eq!(authenticate(&guard, "molecule", "vaultpw"), Some(15));
+        assert_eq!(authenticate(&guard, "molecule", "droneslab"), None);
+        // cert SAN: configured IP present in DER
+        let key = EcGroup::p256().generate_private().unwrap();
+        let cert = self_signed_cert_sans(&key, "switch1", &["ip:172.24.23.6".to_string(), "dns:switch1.lab".to_string()]).unwrap();
+        assert!(cert.windows(4).any(|w| w == [172, 24, 23, 6]));
+        assert!(cert.windows(11).any(|w| w == b"switch1.lab"));
+    }
+
+    #[test]
+    fn https_eapi_collect_batch_real_curl() {
+        if Command::new("curl").arg("--version").output().is_err() {
+            return;
+        }
+        let (rt, io) = test_router();
+        let port = free_port();
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let rt2 = Arc::clone(&rt);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let rt3 = Arc::clone(&rt2);
+                let io3 = Arc::clone(&io);
+                std::thread::spawn(move || serve_https(stream, rt3, io3));
+            }
+        });
+        for (format, needle) in [("text", "Hostname: switch1"), ("json", "\"hostname\":\"switch1\"")] {
+            let payload = format!(
+                r#"{{"jsonrpc":"2.0","method":"runCmds","params":{{"version":1,"cmds":[{{"cmd":"enable","input":""}},"show hostname","show version","show inventory","show ip interface brief"],"format":"{}"}},"id":"1"}}"#,
+                format
+            );
+            let out = Command::new("curl")
+                .args(["-sk", "-u", "molecule:testpass123", "-H", "Content-Type: application/json",
+                       "-d", &payload, &format!("https://127.0.0.1:{}/command-api", port)])
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains(needle), "{}: {}", format, stdout);
+            assert!(!stdout.contains("\"error\""), "{}: {}", format, stdout);
+        }
+        // failing command: Arista error shape with prior results in data
+        let out = Command::new("curl")
+            .args(["-sk", "-u", "molecule:testpass123", "-d",
+                   r#"{"jsonrpc":"2.0","method":"runCmds","params":{"version":1,"cmds":["show hostname","show nosuchthing"],"format":"text"},"id":"2"}"#,
+                   &format!("https://127.0.0.1:{}/command-api", port)])
+            .output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("\"code\":1002"), "{}", stdout);
+        assert!(stdout.contains("CLI command 2 of 2"), "{}", stdout);
+        assert!(stdout.contains("\"errors\""), "{}", stdout);
     }
 
     #[test]

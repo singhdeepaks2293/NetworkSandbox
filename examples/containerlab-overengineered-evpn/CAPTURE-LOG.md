@@ -107,3 +107,52 @@ and record per-stage results here, pass or fail.
   EPERM in sandbox, so SNMP datagrams were exercised in-process
   through the identical handler; live UDP on the lab host still to
   verify after redeploy.
+
+## Entry 5 — Molecule #86 SSH NETMIKO_AUTH_FAILED + eAPI COMMAND_REJECTED (2026-12-14)
+- Symptom (live, switch1 172.24.23.6, Molecule 3b09943a): SSH
+  inventory.collect host-key ECDSA verified, then
+  NETMIKO_AUTH_FAILED with vault credential switch1-device-
+  credential (user molecule); eAPI tlsVerify=false TLS ok, then
+  COMMAND_REJECTED. eAPI curl -k with lab password had returned
+  HTTP 200, tcp-cli collect passed.
+- Root causes, separated:
+  1. Credential mismatch (SSH): redeploy resets molecule to the
+     boot-config lab password; vault holds the older Dec-13 demo
+     value. Proof in sandbox with real netmiko 4.8.0/paramiko
+     5.1.0: correct lab password authenticates, wrong password
+     raises NetmikoAuthenticationException (exactly Molecule's
+     NETMIKO_AUTH_FAILED mapping). Device cannot know the vault
+     value — sync story in README/boot config (update vault, or
+     set device secret on console, or hash-only
+     `secret sha512 sha512$<hex(sha512(pw))>`).
+  2. Netmiko arista_eos session_preparation (would have failed
+     next, after auth): `terminal width 511` got no
+     `Width set to 511`; `terminal length 0` got no
+     `Pagination disabled`; bare LF empty line got no re-prompt
+     (find_prompt ReadTimeout). All three now EOS-accurate.
+  3. eAPI batch: `show hostname` was NOT IMPLEMENTED (whole
+     runCmds batch failed); parser also executed object keys
+     ("cmd"/"input"/password) as commands for
+     {"cmd":"enable","input":...}. Both fixed; error shape now
+     Arista code 1002 with per-command data; format=json returns
+     structured hostname/version.
+  4. SSH keyboard-interactive was not offered (RFC 4256 now
+     implemented, Password prompt echo-off); publickey/none get a
+     clean failure listing password,keyboard-interactive.
+  5. Cert SAN was DNS:switch1 + 127.0.0.1 only; now also local/
+     mgmt IP + configured `certificate san ip|dns`.
+- Capture evidence: captures-mgmt/ssh-paramiko.pcap (184 frames,
+  stock Netmiko arista_eos connect + 4 collect commands + wrong-
+  password auth failure + keyboard-interactive auth, proxy-tap
+  real payload bytes as Entry 4) and eapi-collect.pcap (20
+  frames, TLS 1.2, text+json collect batches incl. enable object
+  and show hostname). Session log: terminal width 511 -> Width
+  set to 511, terminal length 0 -> Pagination disabled, prompt
+  switch1# (privilege 15, no enable needed).
+- Verification: stock ConnectHandler(arista_eos, allow_agent=
+  False, use_keys=False) CONNECT OK, show hostname/version/
+  inventory/ip interface brief all clean; wrong password ->
+  NetmikoAuthenticationException; paramiko auth_interactive OK;
+  eAPI text+json HTTP 200 no error; cert SAN DNS:switch1,
+  127.0.0.1, local IP. Live re-qualification still needs image
+  redeploy + credential sync on the lab host.

@@ -1126,7 +1126,7 @@ fn exec_user(rt: &mut Router, io: &Io, sess: &mut Session, toks: &[&str]) -> Vec
         }
         Ok(5) => cmd_ping(rt, io, &toks[1..]),
         Ok(6) => crate::show::dispatch(rt, &toks[1..]),
-        Ok(7) => cmd_terminal(sess, &toks[1..]),
+        Ok(7) => cmd_terminal(rt, sess, &toks[1..]),
         Ok(8) => invalid(rt), // `traceroute` is NOT IMPLEMENTED (feature `traceroute`).
         Ok(_) => unreachable!(),
         Err(MatchErr::Ambiguous) => ambiguous(rt, toks[0]),
@@ -1173,7 +1173,7 @@ fn exec_priv(rt: &mut Router, io: &Io, sess: &mut Session, toks: &[&str]) -> Vec
         Ok(7) => cmd_ping(rt, io, &toks[1..]),
         Ok(8) => invalid(rt), // `reload` is NOT IMPLEMENTED.
         Ok(9) => crate::show::dispatch(rt, &toks[1..]),
-        Ok(10) => cmd_terminal(sess, &toks[1..]),
+        Ok(10) => cmd_terminal(rt, sess, &toks[1..]),
         Ok(11) => cmd_test_snmp_notification(rt, &toks[1..]),
         Ok(12) => invalid(rt), // `traceroute` is NOT IMPLEMENTED.
         Ok(13) => cmd_write(rt, sess, &toks[1..]),
@@ -1253,7 +1253,7 @@ fn cmd_test_snmp_notification(rt: &mut Router, args: &[&str]) -> Vec<String> {
     Vec::new()
 }
 
-fn cmd_terminal(sess: &mut Session, args: &[&str]) -> Vec<String> {
+fn cmd_terminal(rt: &Router, sess: &mut Session, args: &[&str]) -> Vec<String> {
     if args.len() != 2 {
         return vec!["% Incomplete command.".to_string()];
     }
@@ -1264,11 +1264,24 @@ fn cmd_terminal(sess: &mut Session, args: &[&str]) -> Vec<String> {
     match args[0] {
         "length" => {
             sess.term_length = n;
-            Vec::new()
+            // EOS: `terminal length 0` answers `Pagination
+            // disabled`; Netmiko arista_eos disable_paging waits
+            // for exactly this pattern.
+            if n == 0 && rt.flavour == Flavour::Eos {
+                vec!["Pagination disabled".to_string()]
+            } else {
+                Vec::new()
+            }
         }
         "width" => {
             sess.term_width = n;
-            Vec::new()
+            // EOS answers `Width set to <n>`; Netmiko arista_eos
+            // session_preparation waits for exactly this pattern.
+            if rt.flavour == Flavour::Eos {
+                vec![format!("Width set to {}", n)]
+            } else {
+                Vec::new()
+            }
         }
         _ => vec!["% Invalid input".to_string()],
     }
@@ -1778,7 +1791,11 @@ pub fn hash_secret(pw: &str) -> String {
 /// that already starts with `md5$` is a hash; otherwise it is compared
 /// as plaintext (backwards compatibility with hand-written configs).
 pub fn secret_matches(input: &str, stored: &str) -> bool {
-    if let Some(hex) = stored.strip_prefix("md5$") {
+    if let Some(hex) = stored.strip_prefix("sha512$") {
+        let digest = crate::sha::sha512(input.as_bytes());
+        let mine: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
+        mine == hex
+    } else if let Some(hex) = stored.strip_prefix("md5$") {
         hash_secret(input).as_str() == format!("md5${}", hex).as_str()
     } else {
         input == stored
@@ -1788,7 +1805,7 @@ pub fn secret_matches(input: &str, stored: &str) -> bool {
 /// Store a secret: a value already in `md5$...` form is stored
 /// verbatim (it came from a saved config); anything else is hashed.
 fn store_secret(value: &str) -> String {
-    if value.starts_with("md5$") {
+    if value.starts_with("md5$") || value.starts_with("sha512$") {
         value.to_string()
     } else {
         hash_secret(value)
@@ -2192,6 +2209,18 @@ fn config_mgmt(rt: &mut Router, io: &Io, sess: &mut Session, name: &str, toks: &
         ("api", ["protocol", "https"]) => Vec::new(),
         ("api", ["protocol", "https", "port", n]) => match n.parse::<u16>() { Ok(p) if p > 0 => { rt.mgmt.api_https_port = p; mark_dirty(rt); Vec::new() } _ => invalid(rt) },
         ("api", ["protocol", "http"]) => vec!["% http eAPI NOT IMPLEMENTED (https only)".to_string()],
+        ("api", ["certificate", "san", kind, value]) => {
+            let ok = match *kind {
+                "ip" => value.parse::<std::net::Ipv4Addr>().is_ok(),
+                "dns" => !value.is_empty(),
+                _ => false,
+            };
+            if !ok { return invalid(rt); }
+            let entry = format!("{}:{}", kind, value);
+            if negate { rt.mgmt.cert_sans.retain(|e| e != &entry); }
+            else if !rt.mgmt.cert_sans.contains(&entry) { rt.mgmt.cert_sans.push(entry); }
+            mark_dirty(rt); Vec::new()
+        }
         _ => invalid(rt),
     }
 }

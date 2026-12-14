@@ -95,7 +95,7 @@ that run passes.
 
 ## Management transports on switch1 (Molecule #86)
 
-Real kernel-socket listeners on switch1's mgmt IP (172.24.23.4),
+Real kernel-socket listeners on switch1's mgmt IP (172.24.23.x, DHCP),
 pure Rust in `router/crates/router-core/src/mgmt.rs`, off unless
 configured (boot config enables them):
 
@@ -106,8 +106,24 @@ configured (boot config enables them):
 | SNMPv3 | 161/udp | user `molecule`, auth SHA + priv AES-128 | USM discovery/authPriv, GET/GETNEXT/GETBULK; engineID via `show snmp user` |
 
 Lab-only credentials are in `configs/switch1-boot.cfg` (same
-pattern as admin/droneslab) — rotate to the Molecule vault values
-on the live box. Host/TLS keys persist in `lab-state/switch1/`
+pattern as admin/droneslab). **Credential sync (2026-12-14 live
+failure): a redeploy resets `molecule` to the lab password, so the
+Molecule vault credential `switch1-device-credential` must equal it
+— or set the device to the vault value on console 2261:**
+`enable`, `configure terminal`,
+`username molecule privilege 15 secret <vault-value>`, `end`,
+`write memory`. Hash-only provisioning (no plaintext anywhere):
+`username molecule privilege 15 secret sha512 sha512$<hex(sha512(pw))>`
+(`printf %s "$PW" | sha512sum`). Diagnose with
+`show management ssh` (attempts/successes/failures/last user+method).
+SSH accepts password + keyboard-interactive (Netmiko/Paramiko
+`arista_eos`); eAPI accepts bare-string and
+`{"cmd":"enable","input":"..."}` cmds, format text/json.
+The self-signed eAPI cert SANs cover hostname, 127.0.0.1, the
+container's local/mgmt IP, plus configured
+`certificate san ip|dns <value>` under `management api
+http-commands`, so tlsVerify=true by mgmt IP can work (pin the
+cert; it is still self-signed). Host/TLS keys persist in `lab-state/switch1/`
 across redeploys (start-lab.sh preserves them), so the SSH
 fingerprint stays stable. Captures: `captures-mgmt/` + CAPTURE-LOG
 Entry 4.
