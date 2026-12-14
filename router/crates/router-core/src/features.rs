@@ -183,7 +183,7 @@ pub static FEATURES: &[FeatureDef] = &[
     FeatureDef { id: "ptp", aliases: &[], category: "Management", description: "Precision Time Protocol (needs HW timestamping)", deps: &[], status: "not-implemented", flavours: BOTH },
     FeatureDef { id: "nbar", aliases: &[], category: "Security", description: "NBAR application recognition (needs Cisco protocol packs)", deps: &[], status: "not-implemented", flavours: IOSXE_ONLY },
     FeatureDef { id: "dot1x", aliases: &[], category: "Security", description: "802.1X on router ports (switch-port feature)", deps: &[], status: "not-implemented", flavours: BOTH },
-    FeatureDef { id: "ssh", aliases: &[], category: "Management", description: "SSH server (no SSH transport in a libc-only build)", deps: &[], status: "not-implemented", flavours: BOTH },
+    FeatureDef { id: "ssh", aliases: &[], category: "Management", description: "SSH server (ECDH/ECDSA P-256, AES256-CTR, password auth, mgmt.rs)", deps: &[], status: "implemented", flavours: BOTH },
     FeatureDef { id: "tcl", aliases: &[], category: "Automation", description: "TCL interpreter (Cisco)", deps: &[], status: "not-implemented", flavours: IOSXE_ONLY },
     FeatureDef { id: "bash", aliases: &[], category: "Automation", description: "EOS bash / python / extensions (no shell escape)", deps: &[], status: "not-implemented", flavours: EOS_ONLY },
     FeatureDef { id: "lisp", aliases: &[], category: "Routing", description: "Locator/ID Separation Protocol (needs mapping system)", deps: &[], status: "not-implemented", flavours: IOSXE_ONLY },
@@ -191,6 +191,7 @@ pub static FEATURES: &[FeatureDef] = &[
     FeatureDef { id: "mvpn", aliases: &[], category: "Multicast", description: "Multicast VPN (needs BGP MVPN SAFI + PIM)", deps: &["pim", "mp-bgp"], status: "not-implemented", flavours: BOTH },
     FeatureDef { id: "vpls", aliases: &[], category: "MPLS", description: "Virtual Private LAN Service (needs LDP/BGP-VPLS)", deps: &["mpls"], status: "not-implemented", flavours: BOTH },
     FeatureDef { id: "snmp-mibs", aliases: &[], category: "Telemetry", description: "Protocol MIB tables served by the SNMP agent", deps: &["snmp"], status: "implemented", flavours: BOTH },
+    FeatureDef { id: "eapi", aliases: &[], category: "Management", description: "HTTPS eAPI command-api (TLS1.2 ECDHE-ECDSA-AES-GCM, mgmt.rs)", deps: &[], status: "implemented", flavours: EOS_ONLY },
     FeatureDef { id: "reload", aliases: &[], category: "Management", description: "Reload / scheduled reload / write erase", deps: &[], status: "implemented", flavours: BOTH },
 ];
 
@@ -215,7 +216,7 @@ pub static ALL_FEATURE_NAMES: &[&str] = &[
     "event-handler", "kron", "packet-capture", "track", "dns-client", "tftp-client", "debug",
     "show-system", "banners", "clock", "cli-pipes", "prompt", "watch", "nat-eos-dynamic", "nat64",
     "redistribution", "route-dampening", "vrf-rd-rt", "ucmp", "ptp", "nbar", "dot1x", "ssh", "tcl",
-    "bash", "lisp", "pfr", "mvpn", "vpls", "snmp-mibs", "reload",
+    "bash", "lisp", "pfr", "mvpn", "vpls", "snmp-mibs", "eapi", "reload",
 ];
 
 /// Canonicalise a user-supplied feature name: lower-case, underscores
@@ -430,15 +431,15 @@ mod tests {
     fn features_doc_covers_every_registry_id() {
         // FEATURES.md lives at the workspace root (router/FEATURES.md).
         let doc = include_str!("../../../FEATURES.md");
-        assert!(doc.contains("139 features"), "doc header missing");
+        assert!(doc.contains("140 features"), "doc header missing");
         for f in FEATURES {
             assert!(doc.contains(&format!("`{}`", f.id)), "FEATURES.md missing {}", f.id);
         }
     }
 
     #[test]
-    fn registry_has_139_entries_and_no_duplicates() {
-        assert_eq!(FEATURES.len(), 139, "registry has {} entries", FEATURES.len());
+    fn registry_has_140_entries_and_no_duplicates() {
+        assert_eq!(FEATURES.len(), 140, "registry has {} entries", FEATURES.len());
         let mut ids: Vec<&str> = FEATURES.iter().map(|f| f.id).collect();
         ids.sort_unstable();
         ids.dedup();

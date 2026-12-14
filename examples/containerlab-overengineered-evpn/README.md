@@ -92,3 +92,22 @@ and feature shows inspected; scripts `bash -n` clean. Live wire run
 on the lab host is the parent's step, with packet capture per
 CAPTURE-LOG.md. Nothing here is claimed working on the wire until
 that run passes.
+
+## Management transports on switch1 (Molecule #86)
+
+Real kernel-socket listeners on switch1's mgmt IP (172.24.23.4),
+pure Rust in `router/crates/router-core/src/mgmt.rs`, off unless
+configured (boot config enables them):
+
+| Transport | Port | Auth | Notes |
+|---|---|---|---|
+| SSH | 22 | `molecule` password | ecdh/ecdsa P-256, aes256-ctr, hmac-sha2-256; exec + shell, real CLI; fingerprint: `show management ssh` on console |
+| HTTPS eAPI | 443 | basic auth `molecule` | TLS 1.2 ECDHE-ECDSA-AES128/256-GCM, self-signed; `POST /command-api` runCmds json/text |
+| SNMPv3 | 161/udp | user `molecule`, auth SHA + priv AES-128 | USM discovery/authPriv, GET/GETNEXT/GETBULK; engineID via `show snmp user` |
+
+Lab-only credentials are in `configs/switch1-boot.cfg` (same
+pattern as admin/droneslab) — rotate to the Molecule vault values
+on the live box. Host/TLS keys persist in `lab-state/switch1/`
+across redeploys (start-lab.sh preserves them), so the SSH
+fingerprint stays stable. Captures: `captures-mgmt/` + CAPTURE-LOG
+Entry 4.

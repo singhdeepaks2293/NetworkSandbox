@@ -168,6 +168,8 @@ pub enum Mode {
     /// VXLAN interface config: EOS `interface Vxlan1`, IOS-XE
     /// `interface nve1` (the unit number, normally 1).
     Vxlan(u32),
+    /// `management ssh` / `management api http-commands` (EOS).
+    Mgmt(String),
 }
 
 /// A pending interactive prompt: the next line is the answer, not a
@@ -285,6 +287,7 @@ fn prompt_for(rt: &Router, mode: &Mode) -> String {
         Mode::IfRange(_) => format!("{}(config-if-range)#", host),
         Mode::PortChannel(n) => format!("{}(config-if-Po{})#", host, n),
         Mode::Svi(name) => format!("{}(config-if-{})#", host, name),
+        Mode::Mgmt(name) => format!("{}(config-mgmt-{})#", host, name),
         Mode::CryptoIkeProposal(name) => {
             format!("{}(config-crypto-ikev2-proposal-{})#", host, name)
         }
@@ -460,6 +463,7 @@ fn dispatch(rt: &mut Router, io: &Io, sess: &mut Session, line: &str) -> Vec<Str
             Some(out) => out,
             None => invalid(rt),
         },
+        Mode::Mgmt(name) => config_mgmt(rt, io, sess, &name, &toks, false),
         // Phase 2 submodes: one hook, the owning area claims its mode.
         Mode::RouterIsis(_)
         | Mode::RouterEigrp(_)
@@ -905,6 +909,7 @@ fn mode_help_entries(sess: &Session) -> (&'static str, Vec<HelpEntry>) {
             VRF_HELP.to_vec(),
         ),
         Mode::LineConfig(_) => ("Line configuration commands:", LINE_HELP.to_vec()),
+        Mode::Mgmt(_) => ("Management commands:", vec![("no shutdown", "Enable transport"), ("shutdown", "Disable transport"), ("port", "Listen port"), ("protocol https", "eAPI HTTPS"), ("exit", "Exit mode")]),
         Mode::CryptoIkeProposal(_) => (
             "IKEv2 proposal configuration commands:",
             crate::ipsec_cli::CRYPTO_IKE_PROPOSAL_HELP.to_vec(),
@@ -2103,6 +2108,7 @@ fn config_global(
         "ipv6",
         "line",
         "lldp",
+        "management",
         "logging",
         "no",
         "process",
@@ -2126,8 +2132,9 @@ fn config_global(
         Ok(10) => cmd_ipv6_global(rt, &toks[1..], negate),
         Ok(11) => cmd_line(rt, sess, &toks[1..], negate),
         Ok(12) => cmd_lldp_global(rt, &toks[1..], negate),
-        Ok(13) => cmd_logging(rt, &toks[1..], negate),
-        Ok(14) => {
+        Ok(13) => cmd_management(rt, sess, &toks[1..], negate),
+        Ok(14) => cmd_logging(rt, &toks[1..], negate),
+        Ok(15) => {
             if negate {
                 return invalid(rt); // `no no ...` is invalid
             }
@@ -2136,15 +2143,56 @@ fn config_global(
             }
             config_global(rt, io, sess, &toks[1..], true)
         }
-        Ok(15) => cmd_process_cpu_threshold(rt, &toks[1..], negate),
-        Ok(16) => cmd_router(rt, sess, &toks[1..], negate),
-        Ok(17) => cmd_service(rt, &toks[1..], negate),
-        Ok(18) => cmd_snmp_server(rt, &toks[1..], negate),
-        Ok(19) => cmd_username(rt, &toks[1..], negate),
-        Ok(20) => cmd_vrf_global(rt, sess, &toks[1..], negate),
+        Ok(16) => cmd_process_cpu_threshold(rt, &toks[1..], negate),
+        Ok(17) => cmd_router(rt, sess, &toks[1..], negate),
+        Ok(18) => cmd_service(rt, &toks[1..], negate),
+        Ok(19) => cmd_snmp_server(rt, &toks[1..], negate),
+        Ok(20) => cmd_username(rt, &toks[1..], negate),
+        Ok(21) => cmd_vrf_global(rt, sess, &toks[1..], negate),
         Ok(_) => unreachable!(),
         Err(MatchErr::Ambiguous) => ambiguous(rt, toks[0]),
         Err(MatchErr::NoMatch) => invalid(rt),
+    }
+}
+
+
+/// `management ssh` / `management api http-commands` /
+/// `management snmp port <n>` (EOS; also accepted IOS-XE flavour).
+fn cmd_management(rt: &mut Router, sess: &mut Session, args: &[&str], negate: bool) -> Vec<String> {
+    match args {
+        ["ssh"] => { sess.mode = Mode::Mgmt("ssh".to_string()); Vec::new() }
+        ["ssh", "no", "shutdown"] => { rt.mgmt.ssh_enabled = true; enable_feature_quiet(rt, "ssh"); crate::mgmt::ensure_keys(rt); mark_dirty(rt); Vec::new() }
+        ["ssh", "shutdown"] => { rt.mgmt.ssh_enabled = false; mark_dirty(rt); Vec::new() }
+        ["ssh", "port", n] => match n.parse::<u16>() { Ok(p) if p > 0 => { rt.mgmt.ssh_port = p; mark_dirty(rt); Vec::new() } _ => invalid(rt) },
+        ["api", "http-commands"] => { sess.mode = Mode::Mgmt("api".to_string()); Vec::new() }
+        ["api", "http-commands", "no", "shutdown"] => { rt.mgmt.api_enabled = true; enable_feature_quiet(rt, "eapi"); crate::mgmt::ensure_keys(rt); mark_dirty(rt); Vec::new() }
+        ["api", "http-commands", "shutdown"] => { rt.mgmt.api_enabled = false; mark_dirty(rt); Vec::new() }
+        ["snmp", "port", n] => match n.parse::<u16>() { Ok(p) if p > 0 => { rt.mgmt.snmp_port = p; mark_dirty(rt); Vec::new() } _ => invalid(rt) },
+        _ if negate => invalid(rt),
+        _ => invalid(rt),
+    }
+}
+
+fn config_mgmt(rt: &mut Router, io: &Io, sess: &mut Session, name: &str, toks: &[&str], negate: bool) -> Vec<String> {
+    if let Some(out) = config_common(rt, io, sess, toks, Mode::GlobalConfig) {
+        return out;
+    }
+    let _ = negate;
+    match (name, toks) {
+        (_, ["no", "shutdown"]) => {
+            if name == "ssh" { rt.mgmt.ssh_enabled = true; enable_feature_quiet(rt, "ssh"); }
+            else { rt.mgmt.api_enabled = true; enable_feature_quiet(rt, "eapi"); }
+            crate::mgmt::ensure_keys(rt); mark_dirty(rt); Vec::new()
+        }
+        (_, ["shutdown"]) => {
+            if name == "ssh" { rt.mgmt.ssh_enabled = false; } else { rt.mgmt.api_enabled = false; }
+            mark_dirty(rt); Vec::new()
+        }
+        ("ssh", ["port", n]) => match n.parse::<u16>() { Ok(p) if p > 0 => { rt.mgmt.ssh_port = p; mark_dirty(rt); Vec::new() } _ => invalid(rt) },
+        ("api", ["protocol", "https"]) => Vec::new(),
+        ("api", ["protocol", "https", "port", n]) => match n.parse::<u16>() { Ok(p) if p > 0 => { rt.mgmt.api_https_port = p; mark_dirty(rt); Vec::new() } _ => invalid(rt) },
+        ("api", ["protocol", "http"]) => vec!["% http eAPI NOT IMPLEMENTED (https only)".to_string()],
+        _ => invalid(rt),
     }
 }
 

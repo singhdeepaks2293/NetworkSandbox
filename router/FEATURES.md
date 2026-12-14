@@ -1,4 +1,4 @@
-# Router Features — 139 features
+# Router Features — 140 features
 
 Real router feature catalogue (DESIGN.md §3). Status is ONLY
 `implemented` or `not-implemented`: there is no emulated category.
@@ -170,11 +170,12 @@ auto-enable their feature silently. `show features` lists state;
 | `vpls` | `mpls` | both |
 | `snmp-mibs` | `snmp` | both |
 | `reload` | — | both |
+| `eapi` | — | EOS only |
 
 Coverage is enforced by the unit test
 `features::tests::features_doc_covers_every_registry_id` (in
 `crates/router-core/src/features.rs`): it asserts the header says
-"139 features" and that every registry id appears here in backticks.
+"140 features" and that every registry id appears here in backticks.
 `make verify` greps the same count.
 
 
@@ -236,7 +237,8 @@ Coverage is enforced by the unit test
 - `ptp` — not-implemented — needs hardware timestamping / boundary clock
 - `nbar` — not-implemented — needs Cisco proprietary protocol-pack signatures
 - `dot1x` — not-implemented — switch-port feature, not applicable on a pure router
-- `ssh` — not-implemented — no SSH transport in a libc-only build
+- `ssh` — implemented — SSH server, ecdh/ecdsa P-256 + aes256-ctr + hmac-sha2-256, password auth (mgmt.rs)
+- `eapi` — implemented (EOS only) — HTTPS eAPI command-api, TLS 1.2 ECDHE-ECDSA-AES-GCM (mgmt.rs)
 - `tcl` — not-implemented — no interpreter
 - `bash` — not-implemented — no shell escape
 - `lisp` — not-implemented — needs mapping system + EID/RLOC encap

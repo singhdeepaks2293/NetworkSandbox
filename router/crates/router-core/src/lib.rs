@@ -63,6 +63,7 @@ pub mod ipv6;
 pub mod isis;
 pub mod kron;
 pub mod md5;
+pub mod mgmt;
 pub mod mib2;
 pub mod model;
 pub mod mpbgp;
@@ -630,6 +631,14 @@ fn run_daemon(flavour: Flavour, args: &[String]) {
             }
             Err(e) => eprintln!("routerd: cannot listen on tcp:{}: {}", port, e),
         }
+    }
+
+    // Management-plane kernel listeners (SSH/eAPI/SNMP): reconciled
+    // against configuration, off until configured (mgmt.rs).
+    {
+        let rt2 = Arc::clone(&rt);
+        let io2 = Arc::clone(&io);
+        thread::spawn(move || mgmt::reconcile_loop(rt2, io2, &STOP));
     }
 
     // ---- periodic engine ---------------------------------------------------

@@ -273,7 +273,7 @@ fn sflow_counters(rt: &Router, if_index: usize) -> Option<SflowIfCounters> {
 
 /// Build the caller-owned `SnmpV3Mib` for one query from real
 /// router state (same pattern as `snmp::mib_from_router`).
-fn build_v3_mib(rt: &Router) -> SnmpV3Mib {
+pub(crate) fn build_v3_mib(rt: &Router) -> SnmpV3Mib {
     let uptime_cs = rt.started.elapsed().as_millis() as u32 / 10;
     let base = crate::snmp::mib_from_router(rt, uptime_cs);
     SnmpV3Mib {
@@ -302,7 +302,7 @@ fn build_v3_mib(rt: &Router) -> SnmpV3Mib {
 /// `sysContact` / `sysLocation` have no `Router` field, so SETs to
 /// them are acknowledged by the agent but do not persist across
 /// requests (see the module header / integration report).
-fn apply_v3_set_effects(rt: &mut Router, before: &SnmpV3Mib, after: &SnmpV3Mib) {
+pub(crate) fn apply_v3_set_effects(rt: &mut Router, before: &SnmpV3Mib, after: &SnmpV3Mib) {
     if after.sys_name != before.sys_name && !after.sys_name.is_empty() {
         rt.hostname = after.sys_name.clone();
         rt.syslog.hostname = after.sys_name.clone();

@@ -19,9 +19,10 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /src/target/release/router-eos /usr/local/bin/router-eos
 RUN mkdir -p /data /run/router
-# CLI over TCP (telnet-style) and SNMP. The container runs as root so
+# CLI over TCP (telnet-style), SSH, HTTPS eAPI and SNMP (mgmt.rs;
+# listeners bind only when configured). The container runs as root so
 # the dataplane can open AF_PACKET sockets and the SNMP agent can bind
 # UDP 161; this is a lab appliance, not a production service.
-EXPOSE 2200 161/udp
+EXPOSE 2200 22 443 161/udp
 ENTRYPOINT ["/usr/local/bin/router-eos"]
 CMD ["daemon", "--tcp", "2200", "--config", "/data/eos-router-1/startup-config"]

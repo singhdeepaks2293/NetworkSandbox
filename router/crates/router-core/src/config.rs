@@ -213,6 +213,12 @@ pub fn save_lines(rt: &Router) -> Vec<String> {
         body.push("!".to_string());
         body.extend(snmp_lines);
     }
+    // Management transports (SSH/eAPI/SNMP kernel listeners).
+    let mgmt_lines = rt.mgmt.save_lines();
+    if !mgmt_lines.is_empty() {
+        body.push("!".to_string());
+        body.extend(mgmt_lines);
+    }
     // Syslog: `logging on` (EOS) + module lines + console level when
     // it differs from the flavour default. Only rendered when the
     // syslog feature is in use or the state differs from the flavour

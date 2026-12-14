@@ -1109,6 +1109,8 @@ pub struct Router {
     ///
     /// CLI-contract addition (cli.rs).
     pub aaa_new_model: bool,
+    /// Management-plane transports (SSH/eAPI/SNMP kernel listeners).
+    pub mgmt: crate::mgmt::MgmtState,
 }
 
 impl Router {
@@ -1217,6 +1219,7 @@ impl Router {
             user_secrets: HashMap::new(),
             service_lines: Vec::new(),
             aaa_new_model: false,
+            mgmt: crate::mgmt::MgmtState::default(),
         };
         // EOS defaults: buffered logging on, console at errors
         // (syslog.rs `set_eos_defaults`).

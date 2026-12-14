@@ -293,8 +293,8 @@ decrypted packet would double-wrap). See DESIGN.md §13c.
 ## Not implemented
 
 The following are `not-implemented` in the registry
-([FEATURES.md](FEATURES.md)) — 20 of 139 features — listed here,
-not claimed built: `netconf`, `restconf`, `gnmi`, `ssh`, `ptp`,
+([FEATURES.md](FEATURES.md)) — 19 of 140 features — listed here,
+not claimed built: `netconf`, `restconf`, `gnmi`, `ptp`,
 `nbar`, `dot1x`, `tcl`, `bash`, `lisp`, `pfr`, `mvpn`, `vpls`,
 `snmp-trap-msdp`, `snmp-trap-isis`, `snmp-trap-eigrp`,
 `snmp-trap-pim`, `snmp-trap-mpls-ldp`, `snmp-trap-bfd`,

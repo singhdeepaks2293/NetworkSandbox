@@ -119,6 +119,7 @@ pub fn dispatch(rt: &mut Router, toks: &[&str]) -> Vec<String> {
         "ipv6",
         "lldp",
         "logging",
+        "management",
         "privilege",
         "running-config",
         "snmp",
@@ -144,13 +145,14 @@ pub fn dispatch(rt: &mut Router, toks: &[&str]) -> Vec<String> {
         Ok(10) => show_ipv6(rt, &toks[1..]),
         Ok(11) => show_lldp(rt, &toks[1..]),
         Ok(12) => show_logging(rt),
-        Ok(13) => show_privilege(rt),
-        Ok(14) => crate::config::save_lines(rt),
-        Ok(15) => show_snmp(rt, &toks[1..]),
-        Ok(16) => show_startup_config(rt),
-        Ok(17) => show_users(rt),
-        Ok(18) => show_version(rt),
-        Ok(19) => show_vrf(rt, &toks[1..]),
+        Ok(13) => show_management(rt, &toks[1..]),
+        Ok(14) => show_privilege(rt),
+        Ok(15) => crate::config::save_lines(rt),
+        Ok(16) => show_snmp(rt, &toks[1..]),
+        Ok(17) => show_startup_config(rt),
+        Ok(18) => show_users(rt),
+        Ok(19) => show_version(rt),
+        Ok(20) => show_vrf(rt, &toks[1..]),
         Ok(_) => unreachable!(),
         Err(MatchErr::Ambiguous) => crate::cli::ambiguous(rt, toks[0]),
         Err(MatchErr::NoMatch) => invalid(rt),
@@ -548,7 +550,19 @@ fn show_logging(rt: &Router) -> Vec<String> {
 /// `show snmp` (real counters only) and `show snmp notification`
 /// (EOS only; the 4.37 manual §4.1 notification table with the real
 /// Yes/No state per notification).
+fn show_management(rt: &Router, args: &[&str]) -> Vec<String> {
+    match args {
+        [] => crate::mgmt::show_lines(rt, ""),
+        ["ssh"] => crate::mgmt::show_lines(rt, "ssh"),
+        ["api"] | ["api", "http-commands"] => crate::mgmt::show_lines(rt, "api"),
+        _ => invalid(rt),
+    }
+}
+
 fn show_snmp(rt: &Router, args: &[&str]) -> Vec<String> {
+    if args.first().is_some_and(|a| *a == "user" || *a == "engineid" || *a == "engineID") {
+        return rt.snmpv3.show_lines();
+    }
     if args.first().is_some_and(|a| *a == "notification") {
         return show_snmp_notification(rt);
     }

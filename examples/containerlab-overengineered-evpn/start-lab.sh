@@ -52,10 +52,20 @@ docker pull "$ALPINE_IMAGE"
 # so each run boots from the same underlay-only state.
 echo "== Staging boot configs into lab-state/ =="
 for sw in switch1 switch2 switch3; do
+    for k in mgmt-ssh-host-key mgmt-tls-key; do
+        cp "$SCRIPT_DIR/lab-state/$sw/$k" "$SCRIPT_DIR/lab-state/.keys-$sw-$k" 2>/dev/null || true
+    done
     # Containers run as root; lab-state may hold root-owned files.
     rm -rf "$SCRIPT_DIR/lab-state/$sw" 2>/dev/null || \
         docker run --rm -v "$SCRIPT_DIR/lab-state:/ls" alpine rm -rf "/ls/$sw" 2>/dev/null || true
     mkdir -p "$SCRIPT_DIR/lab-state/$sw"
+    # Preserve management host/TLS keys across redeploys so the SSH
+    # fingerprint Molecule pinned stays valid.
+    for k in mgmt-ssh-host-key mgmt-tls-key; do
+        if [ -f "$SCRIPT_DIR/lab-state/.keys-$sw-$k" ]; then
+            cp "$SCRIPT_DIR/lab-state/.keys-$sw-$k" "$SCRIPT_DIR/lab-state/$sw/$k" 2>/dev/null || true
+        fi
+    done
     cp "$SCRIPT_DIR/configs/$sw-boot.cfg" "$SCRIPT_DIR/lab-state/$sw/startup-config"
     chmod u+w "$SCRIPT_DIR/lab-state/$sw/startup-config"
 done

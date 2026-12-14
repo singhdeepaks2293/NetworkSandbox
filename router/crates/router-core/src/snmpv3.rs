@@ -734,12 +734,17 @@ impl SnmpV3State {
             max_repetitions: 0,
         };
         let scoped = encode_scoped_pdu(&self.engine_id, &pdu);
+        // Report must carry our engineID/boots/time in the USM
+        // parameters or real managers cannot complete discovery
+        // (RFC 3414 section 3.2); previously empty, caught by the
+        // mgmt kernel-agent test 2026-12-14.
+        let engine_id = self.engine_id.clone();
         let out = encode_message_parts(
             msg_id,
             SecurityLevel::NoAuthNoPriv,
-            &[],
-            0,
-            0,
+            &engine_id,
+            self.engine_boots,
+            self.engine_time(),
             "",
             &[],
             &[],

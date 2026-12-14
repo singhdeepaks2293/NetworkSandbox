@@ -69,3 +69,41 @@ and record per-stage results here, pass or fail.
 - Fix: is_our_mac includes Active VARP virtual MAC + HA group
   virtual MACs.
 - Verification capture: pending redeploy + rerun.
+
+## Entry 4 — management transports SSH/eAPI/SNMPv3 (2026-12-14)
+- Symptom: Molecule #86 qualification needs real SSH 22, HTTPS eAPI
+  443 and SNMPv3 UDP 161 on switch1 mgmt IP; device had only the
+  plaintext console 2200. Feature registry marked ssh
+  not-implemented; SNMPv3 USM existed but only on dataplane ports,
+  not the kernel management interface.
+- Capture evidence: proxy-tap pcaps in captures-mgmt/ (sandbox
+  tcpdump/UDP-send blocked; payload bytes are real wire bytes,
+  L2/L3 headers reconstructed, see mgmt-capture.py):
+  ssh.pcap — OpenSSH_9.6 banner, KEXINIT both ways, ECDH init/reply
+  + NEWKEYS, then encrypted aes256-ctr/hmac-sha2-256; exec and
+  interactive shell both worked. First run: OpenSSH "padding error:
+  need 8 block 16 mod 8" + MAC incorrect — root cause: encrypted
+  SSH packets must pad to the cipher block size (16), not 8.
+  eapi-https.pcap — TLSv1.2 ClientHello, ServerHello, Certificate,
+  ServerKeyExchange+Done, ClientKeyExchange+CCS+Finished, CCS,
+  Finished, Application Data, close_notify; openssl: ECDHE-ECDSA-
+  AES128-GCM-SHA256, subject CN=switch1, self-signed verify 18.
+  snmpv3.pcap — discovery get-request, Report
+  (usmStatsUnknownEngineIDs), then encryptedPDU authPriv request
+  and response. Discovery initially returned an EMPTY engineID in
+  USM parameters (encode_report bug) — real managers could not
+  complete discovery; fixed to carry engineID/boots/time.
+- Fix: router-core mgmt.rs — pure-Rust SSH server (ecdh/ecdsa
+  P-256, aes256-ctr, hmac-sha2-256, password auth, exec+shell on
+  the real CLI), TLS 1.2 eAPI (ECDHE-ECDSA-AES128/256-GCM,
+  POST /command-api runCmds, basic auth), kernel UDP SNMP agent
+  (v2c + v3 USM authPriv) reconciled against config; off by
+  default, `management ssh` / `management api http-commands`.
+  Keys persist beside startup-config (0600), fingerprint via
+  `show management ssh`.
+- Verification: cargo tests with real OpenSSH client and curl
+  (mgmt::tests), daemon boot-config listeners on 22022/22443/22161
+  in sandbox, captures above decoded with tshark. UDP wire send is
+  EPERM in sandbox, so SNMP datagrams were exercised in-process
+  through the identical handler; live UDP on the lab host still to
+  verify after redeploy.

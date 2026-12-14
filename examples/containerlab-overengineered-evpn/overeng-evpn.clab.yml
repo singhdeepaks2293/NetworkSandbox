@@ -12,6 +12,8 @@ name: overeng-evpn
 # switch1/switch2 EOS image, switch3 IOS-XE image (existing router
 # images, tcpdump+ping inside). eth0 = containerlab management.
 # Consoles: telnet 127.0.0.1 2261/2262/2263 (no login).
+# switch1 management (Molecule #86): SSH 22, HTTPS eAPI 443,
+# SNMPv3 UDP 161 on its mgmt IP (172.24.23.4); see README.
 # Boot configs bind from lab-state/ copies (daemon autosaves there);
 # use ./start-lab.sh, not bare containerlab deploy.
 # Mgmt subnet 172.24.23.0/24 (20=evpn, 21=drones, 22=junos labs).
@@ -27,7 +29,7 @@ topology:
       image: networksandbox-router-eos:latest
       cmd: daemon --tcp 2200 --config /data/eos-router-1/startup-config --hostname switch1 --ports eth1,eth2
       binds:
-        - lab-state/switch1/startup-config:/data/eos-router-1/startup-config
+        - lab-state/switch1:/data/eos-router-1
       cap-add:
         - NET_ADMIN
         - NET_RAW
