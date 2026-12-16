@@ -1,0 +1,26 @@
+{
+    "hooks": {
+        "PostToolUse": [
+            {
+                "hooks": [
+                    {
+                        "command": "python3 scripts/hooks/check.py --docker-copy --agents",
+                        "type": "command"
+                    }
+                ],
+                "matcher": "Edit|Write"
+            }
+        ],
+        "PreToolUse": [
+            {
+                "hooks": [
+                    {
+                        "command": "python3 scripts/hooks/check.py --pretooluse",
+                        "type": "command"
+                    }
+                ],
+                "matcher": "Bash"
+            }
+        ]
+    }
+}

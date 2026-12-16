@@ -1,0 +1,4 @@
+#!/bin/sh
+# Install: git config core.hooksPath scripts/hooks
+exec python3 "$(git rev-parse --show-toplevel)/scripts/hooks/check.py" \
+  --root "$(git rev-parse --show-toplevel)" --all
