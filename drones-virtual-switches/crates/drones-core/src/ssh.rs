@@ -285,6 +285,32 @@ impl Handler for SshHandler {
         Ok(())
     }
 
+    /// SSH exec channel (`ssh host "show version"`): run one CLI line,
+    /// return its output, exit 0, close. Collectors (Molecule) use exec,
+    /// not an interactive shell; without this the client hangs.
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        let command = String::from_utf8_lossy(data).to_string();
+        let output = match self.session.as_mut() {
+            Some(sess) => sess.handle_line(command.trim()),
+            None => String::new(),
+        };
+        let handle = session.handle();
+        if !output.is_empty() {
+            let text = format!("{}\n", output.trim_end_matches('\n')).replace('\n', "\r\n");
+            let _ = handle.data(channel, CryptoVec::from(text.into_bytes())).await;
+        }
+        let _ = handle.exit_status_request(channel, 0).await;
+        let _ = handle.eof(channel).await;
+        let _ = handle.close(channel).await;
+        Ok(())
+    }
+
     async fn window_change_request(
         &mut self,
         _channel: ChannelId,

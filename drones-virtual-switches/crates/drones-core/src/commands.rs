@@ -212,6 +212,9 @@ pub fn command_table(flavour: Flavour) -> Vec<CmdDef> {
     let exec = M::EXEC;
     t.push(def(&["show", "version"], exec, 1, "System hardware and software status", h_show_version));
     t.push(def(&["show", "inventory"], exec, 1, "Hardware inventory", h_show_inventory));
+    if flavour == Flavour::Eos {
+        t.push(def(&["show", "hostname"], exec, 1, "System hostname", h_show_hostname));
+    }
     t.push(def(&["show", "running-config"], exec, 1, "Current operating configuration", h_show_running));
     t.push(def(&["show", "run"], exec, 1, "Current operating configuration", h_show_running));
     t.push(def(&["show", "startup-config"], exec, 1, "Startup configuration", h_show_startup));
@@ -801,6 +804,12 @@ fn h_show_version(s: &mut CliSession, _a: &CmdArgs) -> String {
 
 /// `show inventory` — see `show::show_inventory` for the per-flavour
 /// contract (ntc-templates shapes Molecule parses).
+/// EOS `show hostname` (IOS-XE has no such command).
+fn h_show_hostname(s: &mut CliSession, _a: &CmdArgs) -> String {
+    let st = lock(&s.state);
+    format!("Hostname: {}\nFQDN: {}\n", st.config.hostname, st.config.hostname)
+}
+
 fn h_show_inventory(s: &mut CliSession, _a: &CmdArgs) -> String {
     show::show_inventory(&lock(&s.state))
 }

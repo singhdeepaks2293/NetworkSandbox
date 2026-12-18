@@ -214,7 +214,7 @@ pub fn parse_ipmask(values: &[String]) -> Option<(Ipv4Addr, Ipv4Addr)> {
         // Mask must be a contiguous-ones mask.
         let m = u32::from(mask);
         let inv = !m;
-        if inv != 0 && (inv & (inv + 1)) != 0 {
+        if inv != 0 && (inv & inv.wrapping_add(1)) != 0 {
             return None;
         }
         return Some((ip, mask));

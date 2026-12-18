@@ -1115,7 +1115,7 @@ pub fn show_lldp_neighbors(st: &RouterState, detail: bool) -> String {
             out.push_str("Device ID           Local Intf     Hold-time  Capability      Port ID\n");
             for n in &nbrs {
                 out.push_str(&format!(
-                    "{:<20}{:<15}{:<11}{:<16}{}\n",
+                    "{:<20} {:<20} {:<10} {:<16} {}\n",
                     n.device_id, n.local_iface, n.ttl, "R", n.port_id
                 ));
             }
